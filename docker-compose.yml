@@ -38,9 +38,17 @@ name: crmbrl
 # WhatsApp): banco, chave de criptografia, endereço público, arquivos e o
 # contrato entre os dois (endereço interno e token do gateway).
 x-ambiente-da-imagem: &ambiente-da-imagem
-  # Mesmas credenciais do serviço banco. Senha com caractere especial de URL
-  # (@ : / ? #) precisa ir codificada (ex.: %40 no lugar de @).
-  DATABASE_URL: postgresql://${BANCO_USUARIO:-crmbrl}:${BANCO_SENHA:-crmbrl}@banco:5432/${BANCO_NOME:-crmbrl}?schema=public
+  # Banco (R35.1). DATABASE_URL_MIGRACAO: o dono (as credenciais do serviço banco),
+  # só para as migrations e o papel da aplicação. DATABASE_URL: o papel próprio da
+  # aplicação (BANCO_APP_USUARIO, sem superusuário, só DML, com a RLS valendo),
+  # criado na subida com a senha BANCO_APP_SENHA (openssl rand -hex 32). Sem
+  # BANCO_APP_SENHA, a API usa o dono, como antes (com aviso no log e na Saúde).
+  # Senha com caractere especial de URL (@ : / ? #) precisa ir codificada
+  # (ex.: %40 no lugar de @).
+  DATABASE_URL: postgresql://${BANCO_APP_USUARIO:-crmbrl_app}:${BANCO_APP_SENHA:-}@banco:5432/${BANCO_NOME:-crmbrl}?schema=public
+  DATABASE_URL_MIGRACAO: postgresql://${BANCO_USUARIO:-crmbrl}:${BANCO_SENHA:-crmbrl}@banco:5432/${BANCO_NOME:-crmbrl}?schema=public
+  BANCO_APP_USUARIO: ${BANCO_APP_USUARIO:-crmbrl_app}
+  BANCO_APP_SENHA: ${BANCO_APP_SENHA:-}
   # Endereço do front (Caddy): base dos links de e-mail e dos endereços de webhook.
   URL_PUBLICA: ${URL_PUBLICA:-http://localhost:8080}
   # Origens aceitas em POST/PUT/PATCH/DELETE e no tempo real (proteção CSRF, R2.9).
@@ -61,6 +69,10 @@ x-ambiente-da-imagem: &ambiente-da-imagem
   WHATSAPP_TOKEN_INTERNO: ${WHATSAPP_TOKEN_INTERNO:-crmbrl-token-interno-de-desenvolvimento-nao-use-em-producao}
   # true = transporte simulado (QR de mentira, sem WhatsApp de verdade).
   WHATSAPP_SIMULADO: ${WHATSAPP_SIMULADO:-false}
+  # G14 (R13.31): serviço de ligações do WhatsApp não oficial. Sem LIGACOES_WA_TOKEN_INTERNO em
+  # produção o recurso fica desligado (a API sobe com aviso).
+  LIGACOES_WA_URL_INTERNA: ${LIGACOES_WA_URL_INTERNA:-http://ligacoes-wa:3300}
+  LIGACOES_WA_TOKEN_INTERNO: ${LIGACOES_WA_TOKEN_INTERNO:-}
   # Graph API da Meta (Instagram e Messenger, R14).
   META_GRAPH_URL: ${META_GRAPH_URL:-https://graph.facebook.com}
   META_GRAPH_VERSAO: ${META_GRAPH_VERSAO:-v24.0}
@@ -72,6 +84,11 @@ x-ambiente-da-imagem: &ambiente-da-imagem
   TYPEFORM_DIALOGO_URL: ${TYPEFORM_DIALOGO_URL:-https://api.typeform.com}
   RD_STATION_API_URL: ${RD_STATION_API_URL:-https://api.rd.services}
   RD_STATION_DIALOGO_URL: ${RD_STATION_DIALOGO_URL:-https://api.rd.services}
+  # Google Agenda e Meet (G11): diálogo OAuth (navegador), token/revogação e APIs. Só mudam para o Google simulado
+  # do ambiente dos agentes; o app do Google (Client ID e segredo) é cadastrado em Configurações > Apps de login.
+  GOOGLE_OAUTH_URL: ${GOOGLE_OAUTH_URL:-https://accounts.google.com}
+  GOOGLE_TOKEN_URL: ${GOOGLE_TOKEN_URL:-https://oauth2.googleapis.com}
+  GOOGLE_API_URL: ${GOOGLE_API_URL:-https://www.googleapis.com}
   # Ligações pelo WhatsApp oficial (R29): STUN opcional do navegador e espera entre pre_accept e accept.
   LIGACOES_STUN_URLS: ${LIGACOES_STUN_URLS:-}
   LIGACOES_ESPERA_PRE_ACEITE_MS: ${LIGACOES_ESPERA_PRE_ACEITE_MS:-800}
@@ -247,6 +264,36 @@ services:
       retries: 3
       start_period: 20s
 
+  ligacoes-wa:
+    # G14 (R13.31): serviço de ligações do WhatsApp não oficial com o motor REAL: WhatsApp Web num
+    # Chromium headless por número (imagem própria, Dockerfile.ligacoes-wa; ~300–500 MB por número
+    # conectado). Opcional, no perfil "ligacoes": suba com `docker compose --profile ligacoes up -d`
+    # (ou COMPOSE_PROFILES=ligacoes no .env) depois de definir LIGACOES_WA_TOKEN_INTERNO (32+
+    # caracteres, o mesmo na API). Sem o token a API deixa o recurso desligado. Perfis do Chrome no
+    # volume ligacoes-wa-dados (apagar o volume = parear de novo). O simulado (mesmo contrato, nada vai
+    # ao WhatsApp) é o comando "ligacoes-wa-simulado" da imagem da API: é o que o ambiente dos agentes usa.
+    profiles: ['ligacoes']
+    build:
+      context: .
+      dockerfile: Dockerfile.ligacoes-wa
+    restart: unless-stopped
+    command: ['ligacoes-wa']
+    environment:
+      LIGACOES_WA_TOKEN_INTERNO: ${LIGACOES_WA_TOKEN_INTERNO:-}
+      LIGACOES_WA_PORTA: '3300'
+      LIGACOES_WA_URL_API: http://api:3000
+      LIGACOES_WA_MAXIMO_NUMEROS: ${LIGACOES_WA_MAXIMO_NUMEROS:-5}
+      # false: o seccomp padrão do Docker não deixa o sandbox do Chromium abrir (ver README).
+      LIGACOES_WA_CHROME_SANDBOX: ${LIGACOES_WA_CHROME_SANDBOX:-false}
+    volumes:
+      - ligacoes-wa-dados:/dados
+    # O Chromium usa /dev/shm; o padrão do Docker (64 MB) é pouco (o Chrome também recebe --disable-dev-shm-usage).
+    shm_size: 256mb
+    # Sem porta no host: só a API fala com o serviço (http://ligacoes-wa:3300).
+    depends_on:
+      api:
+        condition: service_healthy
+
   backup:
     # Backup diário do banco: pg_dump (formato custom) no volume "backups", com
     # retenção por dias, e o resultado de cada execução em /backups/ultimo.json
@@ -293,3 +340,5 @@ volumes:
   modelos-whisper:
   # Dumps do banco (serviço backup) e ultimo.json; a API lê só.
   backups:
+  # Perfis do Chrome do serviço ligacoes-wa (um por número pareado): a sessão do WhatsApp Web.
+  ligacoes-wa-dados:

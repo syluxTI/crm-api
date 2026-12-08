@@ -79,6 +79,11 @@ describe('Login facilitado (e2e, R32.22 a R32.26)', () => {
     admin = await entrarComo(t, adminUsuario);
   });
 
+  afterEach(() => {
+    // R14.10 — nenhuma chamada com token saiu sem o appsecret_proof certo.
+    expect(graph.prova.recusadas).toEqual([]);
+  });
+
   afterAll(async () => {
     await t.fechar();
     await Promise.all([graph.parar(), typeform.parar(), rd.parar()]);
@@ -233,12 +238,13 @@ describe('Login facilitado (e2e, R32.22 a R32.26)', () => {
   // R32.22 — apps de login
   // -------------------------------------------------------------------------
 
-  it('cenário 383 (R32.22, R10.3) — Configurações traz os 3 apps sempre; o Admin cadastra com o par conferido na Graph; o segredo nunca volta e a auditoria não leva valores', async () => {
+  it('cenário 383 (R32.22, R10.3) — Configurações traz os 4 apps sempre (com o Google, G11); o Admin cadastra com o par conferido na Graph; o segredo nunca volta e a auditoria não leva valores', async () => {
     const vazio = (await admin.get(APPS).expect(200)).body as AppDto[];
     expect(vazio.map(({ aplicativo }) => aplicativo)).toEqual([
       'META',
       'TYPEFORM',
       'RD_STATION',
+      'GOOGLE',
     ]);
     expect(vazio.every(({ configurado }) => !configurado)).toBe(true);
     expect(vazio[0].enderecoDeRetorno).toBe(

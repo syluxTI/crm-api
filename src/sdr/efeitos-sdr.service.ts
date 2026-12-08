@@ -7,7 +7,9 @@
 import { Injectable } from '@nestjs/common';
 import { DistribuicaoDaFila } from '../atendimento/distribuicao-fila.service';
 import { MotorDoAtendimento } from '../atendimento/motor-do-atendimento.service';
+import { AuditoriaService } from '../auditoria/auditoria.service';
 import { contextoAtual } from '../comum/contexto/contexto-requisicao';
+import { instantaneoDoContato } from '../contatos/instantaneos';
 import { EventosDominioService } from '../eventos/eventos-dominio.service';
 import type {
   Canal,
@@ -20,6 +22,7 @@ import type {
 import { NotificacoesService } from '../notificacoes/notificacoes.service';
 import type { Tx } from '../prisma/prisma.service';
 import { type ConfiguracaoParaOMotor } from './configuracao-sdr.service';
+import type { CategoriaDePassagem } from './categoria-passagem';
 import type { CriterioDoMotor } from './qualificacao';
 import {
   QualificacaoSdrService,
@@ -53,6 +56,8 @@ export interface DadosDoEfeito {
   respostaEnviada?: boolean;
   /** Quem aprovou (modo sugestão) ou nulo (a IA agiu sozinha). */
   aprovadoPor?: { id: string; nome: string } | null;
+  /** Categoria da passagem (BI); sem ela, deduzida do motivo. */
+  categoria?: CategoriaDePassagem;
 }
 
 @Injectable()
@@ -64,7 +69,54 @@ export class EfeitosSdrService {
     private readonly eventos: EventosDominioService,
     private readonly qualificacao: QualificacaoSdrService,
     private readonly transicoes: TransicoesSdrService,
+    private readonly auditoria: AuditoriaService,
   ) {}
+
+  /**
+   * Opt-out (R4.6) pedido na conversa que a IA começou (prospecção, R31.27):
+   * marca o contato, audita como os Disparos (`contato.atualizado`, com a regra)
+   * e publica o evento. Idempotente: já com opt-out, não faz nada.
+   */
+  async aplicarOptOutDaProspeccao(
+    tx: Tx,
+    contatoId: string,
+    origem: { prospeccaoId: string | null; conversaId: string },
+  ): Promise<boolean> {
+    const contato = await tx.contato.findFirst({
+      where: { id: contatoId, excluidoEm: null },
+    });
+    if (!contato || contato.optOutMarketing) {
+      return false;
+    }
+    const depois = await tx.contato.update({
+      where: { id: contatoId },
+      data: { optOutMarketing: true, optOutEm: new Date() },
+    });
+    await this.auditoria.registrar(tx, {
+      acao: 'contato.atualizado',
+      entidade: 'contato',
+      entidadeId: contatoId,
+      resumo:
+        `Contato "${contato.nome}" pediu para não receber mais mensagens (opt-out) na conversa da prospecção pela IA`.slice(
+          0,
+          300,
+        ),
+      dados: {
+        alteracoes: { optOutMarketing: { de: false, para: true } },
+        regra: 'R4.6',
+        origem: 'prospeccao',
+        prospeccaoId: origem.prospeccaoId,
+        conversaId: origem.conversaId,
+      },
+      relacionados: { empresa: depois.empresaId },
+    });
+    await this.eventos.publicar(tx, 'contato.atualizado', {
+      ...instantaneoDoContato(depois),
+      camposAlterados: ['optOutMarketing'],
+      motivo: 'opt_out_prospeccao',
+    });
+    return true;
+  }
 
   /**
    * A resposta da IA ao contato, pelo mesmo caminho do Atendimento (mensagem
@@ -205,6 +257,7 @@ export class EfeitosSdrService {
       temperatura: dados.temperatura,
       modo: estado.modo,
       usuarioId: dados.aprovadoPor?.id ?? contextoAtual().usuario?.id ?? null,
+      categoria: dados.categoria,
     });
     await this.eventos.publicar(tx, EVENTOS_DO_SDR.PASSOU_PARA_HUMANO, {
       conversaId: conversa.id,

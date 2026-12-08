@@ -10,6 +10,8 @@ import {
   TOKEN_INTERNO_DESENVOLVIMENTO,
   URL_PUBLICA_DESENVOLVIMENTO,
   type VariaveisDeAmbiente,
+  PORTA_PADRAO_LIGACOES_WA,
+  TOKEN_LIGACOES_WA_DESENVOLVIMENTO,
 } from './ambiente';
 
 const URL_DO_BANCO =
@@ -31,6 +33,7 @@ const PRODUCAO: VariaveisDeAmbiente = {
   ARQUIVOS_CHAVE: 'crmbrl',
   ARQUIVOS_SEGREDO: 'segredo-do-minio',
   WHATSAPP_TOKEN_INTERNO: TOKEN_INTERNO,
+  LIGACOES_WA_TOKEN_INTERNO: 'l'.repeat(40),
 };
 
 function ler(variaveis: VariaveisDeAmbiente) {
@@ -104,8 +107,15 @@ describe('lerAmbiente', () => {
         typeformDialogoUrl: 'https://api.typeform.com',
         rdStationUrl: 'https://api.rd.services',
         rdStationDialogoUrl: 'https://api.rd.services',
+        googleOauthUrl: 'https://accounts.google.com',
+        googleTokenUrl: 'https://oauth2.googleapis.com',
+        googleApiUrl: 'https://www.googleapis.com',
       },
       ligacoes: { stunUrls: [], esperaPreAceiteMs: 800 },
+      ligacoesWa: {
+        urlInterna: `http://localhost:${PORTA_PADRAO_LIGACOES_WA}`,
+        tokenInterno: TOKEN_LIGACOES_WA_DESENVOLVIMENTO,
+      },
       trescPlus: {
         ouvinteAtivo: true,
         reconciliacaoMinutos: 10,
@@ -569,6 +579,26 @@ describe('lerAmbiente', () => {
     ).toMatch(/TYPEFORM_DIALOGO_URL[\s\S]*RD_STATION_API_URL/);
   });
 
+  it('R6.11 — o Google (diálogo, token e API) tem padrão real, aceita as falsas e recusa endereço inválido', () => {
+    expect(
+      ler({
+        GOOGLE_OAUTH_URL: 'http://127.0.0.1:3296/google/',
+        GOOGLE_TOKEN_URL: 'http://apoio:8096/google',
+        GOOGLE_API_URL: 'http://apoio:8096/google/',
+      }).integracoes,
+    ).toMatchObject({
+      googleOauthUrl: 'http://127.0.0.1:3296/google',
+      googleTokenUrl: 'http://apoio:8096/google',
+      googleApiUrl: 'http://apoio:8096/google',
+    });
+    expect(
+      problemasDe({
+        DATABASE_URL: URL_DO_BANCO,
+        GOOGLE_API_URL: 'ftp://g',
+      }).join(' '),
+    ).toMatch(/GOOGLE_API_URL/);
+  });
+
   it('R30 — transcrição: URL vazia desliga; limites e modelos validados', () => {
     expect(ler({ TRANSCRICAO_URL: '  ' }).transcricao.url).toBeNull();
     const ligada = ler({
@@ -681,5 +711,40 @@ describe('lerAmbiente', () => {
     expect(
       problemasDe({ DATABASE_URL: URL_DO_BANCO, LOG_FORMATO: 'xml' }),
     ).toHaveLength(1);
+  });
+});
+
+describe('Ambiente — ligações pelo WhatsApp não oficial (G14, R13.31)', () => {
+  it('desenvolvimento: serviço local na 3300, token de desenvolvimento sem aviso', () => {
+    const ambiente = ler({});
+    expect(ambiente.ligacoesWa.urlInterna).toBe('http://localhost:3300');
+    expect(ambiente.ligacoesWa.tokenInterno.length).toBeGreaterThanOrEqual(32);
+    expect(ambiente.avisos.join('\n')).not.toMatch(/LIGACOES_WA/);
+  });
+
+  it('URL sem barra final; token curto é recusado', () => {
+    expect(
+      ler({ LIGACOES_WA_URL_INTERNA: 'http://ligacoes-wa:3300/' }).ligacoesWa
+        .urlInterna,
+    ).toBe('http://ligacoes-wa:3300');
+    expect(
+      problemasDe({
+        DATABASE_URL: URL_DO_BANCO,
+        LIGACOES_WA_TOKEN_INTERNO: 'curto',
+      }).join('\n'),
+    ).toMatch(/LIGACOES_WA_TOKEN_INTERNO precisa ter/);
+  });
+
+  it('produção sem token: sobe com o recurso desligado (token vazio) e avisa', () => {
+    const { LIGACOES_WA_TOKEN_INTERNO: _semToken, ...semToken } = PRODUCAO;
+    const ambiente = lerAmbiente(semToken);
+    expect(ambiente.ligacoesWa.tokenInterno).toBe('');
+    expect(ambiente.avisos.join('\n')).toMatch(
+      /LIGACOES_WA_TOKEN_INTERNO não definido/,
+    );
+    expect(
+      lerAmbiente({ ...PRODUCAO, LIGACOES_WA_TOKEN_INTERNO: TOKEN_INTERNO })
+        .ligacoesWa.tokenInterno,
+    ).toBe(TOKEN_INTERNO);
   });
 });

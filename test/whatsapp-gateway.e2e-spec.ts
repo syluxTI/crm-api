@@ -3,6 +3,7 @@ import { FalhaDefinitivaDeEnvio } from '../src/canais/adaptador-canal';
 import {
   codificarAtor,
   type EventoConexao,
+  type EventoLigacao,
   type EventoMensagemRecebida,
   type EventoStatusDeMensagem,
   gerarIdDeMensagemWhatsapp,
@@ -124,6 +125,69 @@ describe('WhatsApp — gateway: conexão e proteções (e2e)', () => {
       contatoId: contato.id,
     };
   };
+
+  describe('ligações (R13.30)', () => {
+    const ligacoes = async () =>
+      (await gateway.eventos()).filter(
+        (evento): evento is EventoLigacao => evento.tipo === 'ligacao',
+      );
+
+    it('sem a recusa ligada, publica a ligação sem recusar; com ela, recusa e publica rejeitada', async () => {
+      const { numero } = await numeroConectado();
+      const sessao = gateway.transporte.sessao(numero.id);
+      sessao.ligar({ idChamada: 'C1', video: true });
+      await gateway.gerenciador.aguardarAvisos(numero.id);
+      expect(sessao.recusas).toEqual([]);
+
+      await gateway.prisma.whatsappNumero.update({
+        where: { id: numero.id },
+        data: { configuracao: { recusarLigacoes: true } },
+      });
+      sessao.ligar({ idChamada: 'C2' });
+      await gateway.gerenciador.aguardarAvisos(numero.id);
+      expect(sessao.recusas).toEqual([['C2', '5511955554444@s.whatsapp.net']]);
+      expect(
+        (await ligacoes()).map((e) => [e.idChamada, e.video, e.rejeitada]),
+      ).toEqual([
+        ['C1', true, false],
+        ['C2', false, true],
+      ]);
+    });
+
+    it('ligação reproduzida offline não é recusada e segue com offline true', async () => {
+      const { numero } = await numeroConectado();
+      await gateway.prisma.whatsappNumero.update({
+        where: { id: numero.id },
+        data: { configuracao: { recusarLigacoes: true } },
+      });
+      const sessao = gateway.transporte.sessao(numero.id);
+      sessao.ligar({ idChamada: 'C4', offline: true });
+      await gateway.gerenciador.aguardarAvisos(numero.id);
+      expect(sessao.recusas).toEqual([]);
+      expect(
+        (await ligacoes()).map((e) => [e.idChamada, e.offline, e.rejeitada]),
+      ).toEqual([['C4', true, false]]);
+    });
+
+    it('falha ao recusar não derruba nada: publica com rejeitada false', async () => {
+      const { numero } = await numeroConectado();
+      await gateway.prisma.whatsappNumero.update({
+        where: { id: numero.id },
+        data: { configuracao: { recusarLigacoes: true } },
+      });
+      const sessao = gateway.transporte.sessao(numero.id);
+      sessao.falharRecusa = new Error('sem rede');
+      sessao.ligar({ idChamada: 'C3' });
+      await gateway.gerenciador.aguardarAvisos(numero.id);
+      expect((await ligacoes()).map((e) => [e.idChamada, e.rejeitada])).toEqual(
+        [['C3', false]],
+      );
+      const estado = await gateway
+        .pedir('get', `/numeros/${numero.id}/status`)
+        .expect(200);
+      expect(estado.body.status).toBe('CONECTADO');
+    });
+  });
 
   describe('conexão', () => {
     it('QR → AGUARDANDO_QR com a imagem; conectado grava telefone, canal e aquecimento', async () => {
@@ -588,6 +652,49 @@ describe('WhatsApp — gateway: conexão e proteções (e2e)', () => {
         }),
       );
       expect(sessao.enviados).toHaveLength(2); // 31 enviados < 72 do dia 1
+    });
+
+    it('cenário 453 — R31.27 — prazo da abertura da prospecção: passado o prazo (ou no limite do dia com o prazo hoje), FALHOU em vez de adiar para a madrugada', async () => {
+      const { numero } = await numeroConectado({ limiteDiario: 30 });
+      await gateway.prisma.whatsappNumero.update({
+        where: { id: numero.id },
+        data: { aquecimentoDias: 0 },
+      });
+      const agora = new Date(gateway.relogio.agora());
+      await gateway.prisma.whatsappEnvioDiario.create({
+        data: {
+          numeroId: numero.id,
+          dia: dataDoDia(diaEmSaoPaulo(agora)),
+          enviados: 30,
+        },
+      });
+      const prazoHoje = new Date(agora.getTime() + 60 * 60_000).toISOString();
+      // No limite do dia, com o prazo antes de amanhã: falha na hora, nada fica para a madrugada.
+      const ativa = await pedidoDe(numero, { respostaAoContato: false });
+      await gateway.processar({ ...ativa, naoEnviarDepoisDe: prazoHoje });
+      expect(await gateway.envios(numero.id)).toHaveLength(0);
+      expect(await statusPublicados()).toEqual([
+        expect.objectContaining({
+          status: 'FALHOU',
+          erro: 'O número chegou ao limite de 30 envios hoje e o horário de envio acabou: a mensagem não foi enviada.',
+        }),
+      ]);
+      // Prazo vencido (o job voltou depois de uma pausa ou de uma queda): falha sem enviar.
+      const vencida = await pedidoDe(numero, { telefone: '5511944441111' });
+      await gateway.processar({
+        ...vencida,
+        naoEnviarDepoisDe: new Date(agora.getTime() - 1_000).toISOString(),
+      });
+      const sessao = gateway.transporte.sessao(numero.id);
+      expect(sessao.enviados).toHaveLength(0);
+      expect((await statusPublicados()).at(-1)).toMatchObject({
+        status: 'FALHOU',
+        erro: expect.stringContaining('Passou do horário de envio'),
+      });
+      // Dentro do prazo, sai normalmente.
+      const dentro = await pedidoDe(numero, { telefone: '5511944442222' });
+      await gateway.processar({ ...dentro, naoEnviarDepoisDe: prazoHoje });
+      expect(sessao.enviados).toHaveLength(1);
     });
 
     it('número pausado: o envio volta para a fila a cada 5 min e, depois de 24 h, falha', async () => {

@@ -36,6 +36,10 @@ describe('Categoria da passagem para a equipe (R31.22)', () => {
     expect(
       c('BLOQUEIO', 'O canal não aceita resposta agora (janela de 24 h).'),
     ).toBe('janela_24h');
+    expect(c('PASSOU_HUMANO', 'O lead pediu para parar.')).toBe('opt_out');
+    expect(
+      c('PASSOU_HUMANO', 'O contato não quer mais receber mensagens.'),
+    ).toBe('opt_out');
     expect(c('BLOQUEIO', 'O contato está com opt-out: a IA não envia.')).toBe(
       'opt_out',
     );
@@ -44,5 +48,9 @@ describe('Categoria da passagem para a equipe (R31.22)', () => {
     );
     expect(c('FALHA', 'A Anthropic está sobrecarregada.')).toBe('falha_da_ia');
     expect(c('PASSOU_HUMANO', 'Qualquer outra coisa.')).toBe('outro');
+    // R31.26: o "ao terminar" do follow-up que passa para a equipe.
+    expect(c('PASSOU_HUMANO', 'O lead não respondeu ao follow-up.')).toBe(
+      'sem_resposta',
+    );
   });
 });

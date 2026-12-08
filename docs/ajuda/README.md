@@ -31,10 +31,12 @@ Um artigo curto por tarefa, escrito a partir das telas e regras do CRM. Cada art
 
 ## atividades
 - [Criar, concluir e acompanhar atividades](atividades-criar-e-concluir.md)
+- [Conectar a agenda do Google e criar reuniões com Google Meet](agenda-google-e-meet.md)
 
 ## atendimento
 - [Assumir, transferir, resolver e reabrir uma conversa](atendimento-assumir-transferir-resolver.md)
 - [Caixa de entrada do Atendimento e como as conversas chegam](atendimento-caixa-de-entrada.md)
+- [Conversar com o contato pelo WhatsApp a partir do contato, do negócio e da atividade](atendimento-conversar-pelo-contato.md)
 - [Configurar filas, SLA, horário, satisfação e respostas rápidas](atendimento-filas-sla-respostas-rapidas.md)
 - [Histórico de ligações: filtrar, buscar no que foi dito, ouvir e ler a transcrição](atendimento-historico-de-ligacoes.md)
 - [Ligações pelo WhatsApp: atender, ligar e pedir permissão ao cliente](atendimento-ligacoes.md)
@@ -48,6 +50,7 @@ Um artigo curto por tarefa, escrito a partir das telas e regras do CRM. Cada art
 ## disparos
 - [Acompanhar uma campanha, pausar e ver resultados](disparos-acompanhar-e-resultados.md)
 - [Criar e iniciar uma campanha de Disparos](disparos-criar-campanha.md)
+- [Prospecção com a IA: a IA inicia a conversa com contatos da base](sdr-prospeccao.md)
 
 ## chatbot
 - [Criar, testar e publicar um fluxo do Chatbot](chatbot-criar-e-publicar-fluxo.md)
@@ -77,6 +80,7 @@ Um artigo curto por tarefa, escrito a partir das telas e regras do CRM. Cada art
 - [Papéis e o que cada um pode acessar](configuracoes-papeis-e-permissoes.md)
 - [Meu perfil e Minha equipe](configuracoes-perfil-e-minha-equipe.md)
 - [Configurar o SDR com IA](configuracoes-sdr-ia.md)
+- [Follow-up do SDR com IA: retomar o lead que parou de responder](sdr-follow-up.md)
 - [Convidar e editar usuários](configuracoes-usuarios-convidar-editar.md)
 - [Ativar a verificação em duas etapas](configuracoes-verificacao-em-duas-etapas.md)
 
@@ -85,7 +89,7 @@ Um artigo curto por tarefa, escrito a partir das telas e regras do CRM. Cada art
 - [Histórico de dúvidas à IA (Admin)](administracao-duvidas-ia.md)
 - [Integrações: aplicativos, histórico e webhooks de saída](administracao-integracoes-webhooks.md)
 - [Integração ActiveCampaign: passo a passo, teste e erros comuns](integracoes-activecampaign.md)
-- [Apps de login (Meta, Typeform e RD Station): cadastrar uma vez e entrar com um clique](integracoes-apps-de-login.md)
+- [Apps de login (Meta, Typeform, RD Station e Google): cadastrar uma vez e entrar com um clique](integracoes-apps-de-login.md)
 - [Integração Eduzz: passo a passo, teste e erros comuns](integracoes-eduzz.md)
 - [Integração Elementor: passo a passo, teste e erros comuns](integracoes-elementor.md)
 - [Integração Facebook Lead Ads: passo a passo, teste e erros comuns](integracoes-facebook-lead-ads.md)

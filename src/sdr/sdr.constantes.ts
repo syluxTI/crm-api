@@ -11,6 +11,23 @@ export const REGRA_SDR = 'R31';
 /** Fila dos turnos da IA: um job por mensagem do lead, com a espera de agrupamento. */
 export const FILA_TURNO_SDR = 'sdr.turno';
 
+/** Varredura do follow-up (R31.26), todo minuto: reivindica os vencidos e enfileira o turno de follow-up. */
+export const FILA_VARREDURA_FOLLOW_UP_SDR = 'sdr.follow_up.varredura';
+
+/** Quantas conversas a varredura do follow-up reivindica por rodada. */
+export const LOTE_DA_VARREDURA_FOLLOW_UP = 50;
+
+/**
+ * Prioridades na fila `sdr.turno` (no pg-boss, a maior roda antes): o turno de
+ * quem acabou de escrever passa na frente dos follow-ups (por exemplo, na
+ * abertura do horário, quando vencem muitos juntos).
+ */
+export const PRIORIDADE_DO_TURNO_DO_LEAD = 10;
+export const PRIORIDADE_DO_FOLLOW_UP = 0;
+
+/** Trava ocupada no follow-up: volta para o agendamento e a varredura tenta de novo daqui a tanto. */
+export const ESPERA_DO_FOLLOW_UP_COM_TRAVA_SEGUNDOS = 30;
+
 /** Títulos das decisões que carregam um motivo escrito pela IA: o motivo vai no campo próprio, nunca no título (R31.9). */
 export const TITULO_PASSOU_PARA_A_EQUIPE = 'Passou para a equipe';
 export const TITULO_DESQUALIFICOU_O_LEAD = 'Desqualificou o lead';
@@ -50,7 +67,7 @@ export const MAX_TOKENS_DO_TURNO = 8000;
 /** Limites da configuração (a tela valida igual). */
 export const LIMITES_DO_SDR = {
   nomeAssistente: { min: 2, max: 40 },
-  tom: { min: 3, max: 400 },
+  tom: { min: 3, max: 600 },
   apresentacao: { min: 5, max: 300 },
   mensagemPassagem: { min: 5, max: 500 },
   esperaAgrupamentoSegundos: { min: 0, max: 60 },
@@ -69,6 +86,15 @@ export const LIMITES_DO_SDR = {
   criterioOpcao: 80,
   criterios: 30,
   peso: { min: 1, max: 100 },
+  /** Follow-up (R31.26). */
+  followUpTentativas: { min: 1, max: 5 },
+  followUpEsperaMinutos: { min: 5, max: 43_200 },
+  followUpInstrucao: { min: 3, max: 600 },
+  followUpTexto: { min: 2, max: 1000 },
+  templateNome: { min: 1, max: 512 },
+  templateIdioma: { min: 2, max: 15 },
+  templateVariavel: { min: 1, max: 1024 },
+  templateVariaveis: 20,
 } as const;
 
 /** Tamanhos do que vai e volta do modelo. */
@@ -140,6 +166,8 @@ export const TIPOS_NOTIFICACAO_SDR = {
   ORCAMENTO: 'sdr.orcamento',
   /** Admin: a IA não consegue responder (chave recusada). */
   FALHA: 'sdr.falha',
+  /** Quem criou: a prospecção pela IA foi pausada pelo sistema (orçamento, canal, template, IA). */
+  PROSPECCAO_PAUSADA: 'sdr.prospeccao_pausada',
 } as const;
 
 /** Eventos de domínio do SDR (outbox; usados também pelas automações e webhooks da G3). */

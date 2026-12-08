@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { AuditoriaService } from '../auditoria/auditoria.service';
 import type { UsuarioAutenticado } from '../auth/usuario-autenticado';
+import { executarComoSistemaNoBanco } from '../comum/contexto/contexto-requisicao';
 import { type Alteracao, calcularAlteracoes } from '../comum/dados/sanitizar';
 import {
   ConflitoException,
@@ -45,6 +46,9 @@ import { lerDataHora } from './dto/transformacoes';
 import type { AcessoAosFunis } from '../funis/acesso-funis';
 import { funisAcessiveis } from '../funis/acessos-no-banco';
 import { registrarPrimeiraInteracao } from '../funis/primeira-interacao';
+import { FilaService } from '../fila/fila.service';
+import { AgendaService } from './agenda.service';
+import { pedirSincronizacaoGoogle } from './sincronizacao-google';
 import { FUSO_HORARIO_DAS_ATIVIDADES } from './fuso-horario';
 import {
   condicaoAguardandoResultado,
@@ -79,6 +83,8 @@ const CAMPOS_EDITAVEIS = [
   'empresaId',
   'negocioId',
   'resultadoReuniao',
+  'gerarMeet',
+  'convidarContato',
 ] as const;
 
 type CampoEditavel = (typeof CAMPOS_EDITAVEIS)[number];
@@ -96,6 +102,8 @@ const ROTULO_DO_CAMPO: Readonly<Record<CampoEditavel, string>> = {
   empresaId: 'empresa',
   negocioId: 'negócio',
   resultadoReuniao: 'resultado da reunião',
+  gerarMeet: 'link do Google Meet',
+  convidarContato: 'convite ao contato',
 };
 
 /**
@@ -202,6 +210,8 @@ export class AtividadesService {
     private readonly prisma: PrismaService,
     private readonly auditoria: AuditoriaService,
     private readonly eventos: EventosDominioService,
+    private readonly agenda: AgendaService,
+    private readonly fila: FilaService,
   ) {}
 
   /** R6.1, R6.2 — cria a atividade (a nota já nasce concluída). */
@@ -257,6 +267,8 @@ export class AtividadesService {
             dto.tipo === 'REUNIAO' && concluida
               ? (dto.resultadoReuniao ?? null)
               : null,
+          gerarMeet: dto.gerarMeet ?? true,
+          convidarContato: dto.convidarContato ?? false,
           ...vinculos,
         },
       });
@@ -275,9 +287,38 @@ export class AtividadesService {
         if (novaData) await this.remarcar(tx, atividade, novaData);
         await this.registrarInteracao(tx, atividade, usuario.id);
       }
+      await pedirSincronizacaoGoogle(tx, this.fila, [atividade.id]);
       return atividade;
     });
-    return this.carregarResposta(criada.id, usuario);
+    return this.comConflitos(
+      await this.carregarResposta(criada.id, usuario),
+      usuario,
+    );
+  }
+
+  /**
+   * R6.9 — reunião pendente: junta o aviso de conflito (não bloqueia) à
+   * resposta de criar/editar.
+   */
+  private async comConflitos(
+    resposta: AtividadeDto,
+    usuario: UsuarioAutenticado,
+  ): Promise<AtividadeDto> {
+    if (
+      resposta.tipo !== 'REUNIAO' ||
+      resposta.status !== 'PENDENTE' ||
+      !resposta.inicioEm ||
+      !resposta.fimEm
+    ) {
+      return resposta;
+    }
+    resposta.conflitos = await this.agenda.conflitosDaReuniao(usuario, {
+      responsavelId: resposta.responsavel.id,
+      inicioEm: new Date(resposta.inicioEm),
+      fimEm: new Date(resposta.fimEm),
+      ignorarId: resposta.id,
+    });
+    return resposta;
   }
 
   /** R6.6 — `resultadoReuniao` e `novaData` só valem ao criar uma reunião já concluída. */
@@ -499,6 +540,8 @@ export class AtividadesService {
             : dto.resultadoReuniao === undefined
               ? atual.resultadoReuniao
               : dto.resultadoReuniao,
+        gerarMeet: dto.gerarMeet ?? atual.gerarMeet,
+        convidarContato: dto.convidarContato ?? atual.convidarContato,
       };
       const alteracoes = calcularAlteracoes(atual, depois, CAMPOS_EDITAVEIS);
       // `REMARCADA` de novo com outra data só muda a reunião remarcada (o resultado continua o mesmo).
@@ -538,8 +581,9 @@ export class AtividadesService {
         dados: { alteracoes },
         relacionados: relacionadosDe(atualizada),
       });
+      await pedirSincronizacaoGoogle(tx, this.fila, [id]);
     });
-    return this.carregarResposta(id, usuario);
+    return this.comConflitos(await this.carregarResposta(id, usuario), usuario);
   }
 
   /**
@@ -596,6 +640,7 @@ export class AtividadesService {
         await this.remarcar(tx, atualizada, novaData);
       }
       await this.registrarInteracao(tx, atualizada, usuario.id);
+      await pedirSincronizacaoGoogle(tx, this.fila, [id]);
     });
     return this.carregarResposta(id, usuario);
   }
@@ -629,6 +674,7 @@ export class AtividadesService {
         'atividade.cancelada',
         'cancelad',
       );
+      await pedirSincronizacaoGoogle(tx, this.fila, [id]);
     });
     return this.carregarResposta(id, usuario);
   }
@@ -666,6 +712,7 @@ export class AtividadesService {
         'atividade.reaberta',
         'reabert',
       );
+      await pedirSincronizacaoGoogle(tx, this.fila, [id]);
     });
     return this.carregarResposta(id, usuario);
   }
@@ -789,6 +836,7 @@ export class AtividadesService {
       },
       relacionados: relacionadosDe(movida),
     });
+    await pedirSincronizacaoGoogle(tx, this.fila, [movida.id]);
   }
 
   /** R6.6 — a nova reunião pendente de uma remarcação (mesma duração e vínculos). */
@@ -817,6 +865,8 @@ export class AtividadesService {
         empresaId: origem.empresaId,
         negocioId: origem.negocioId,
         remarcadaDeId: origem.id,
+        gerarMeet: origem.gerarMeet,
+        convidarContato: origem.convidarContato,
       },
     });
     const dados = dadosDoEvento(nova);
@@ -829,6 +879,7 @@ export class AtividadesService {
       relacionados: relacionadosDe(nova),
     });
     await this.eventos.publicar(tx, 'atividade.criada', dados);
+    await pedirSincronizacaoGoogle(tx, this.fila, [nova.id]);
   }
 
   /** R6.7 — atividade concluída por uma pessoa (menos nota): primeira interação. */
@@ -874,10 +925,15 @@ export class AtividadesService {
     id: string,
     usuario: QuemConsulta,
   ): Promise<AtividadeDto> {
-    const atividade = await this.prisma.atividade.findUniqueOrThrow({
-      where: { id },
-      include: INCLUSOES_DA_ATIVIDADE,
-    });
+    // R35.2: a resposta de uma gravação já autorizada — quem passou a atividade
+    // a outra pessoa pode não vê-la mais (lida como sistema; o negócio ligado
+    // continua recortado abaixo pelos funis de quem pediu).
+    const atividade = await executarComoSistemaNoBanco(() =>
+      this.prisma.atividade.findUniqueOrThrow({
+        where: { id },
+        include: INCLUSOES_DA_ATIVIDADE,
+      }),
+    );
     return AtividadeDto.de(
       semNegocioInvisivel(
         atividade,

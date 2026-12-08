@@ -11,7 +11,7 @@ import {
   Put,
   Query,
 } from '@nestjs/common';
-import { ApiCookieAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiCookieAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Papeis, UsuarioAtual } from '../auth/decorators';
 import type { UsuarioAutenticado } from '../auth/usuario-autenticado';
 import { ApiRespostasDeErro } from '../comum/erros/documentacao-erros';
@@ -24,12 +24,13 @@ import {
   AtualizarCriterioSdrDto,
   CriarArtigoSdrDto,
   CriarCriterioSdrDto,
-  DefinirModoDoCanalSdrDto,
+  AtualizarCanalSdrDto,
   AprovarSugestaoSdrDto,
   FiltroDecisoesSdrDto,
   ReordenarCriteriosSdrDto,
   TurnoDoSimuladorSdrDto,
 } from './dto/sdr.dto';
+import { PacoteSdrService } from './pacote-sdr.service';
 import { OrcamentoSdrService } from './orcamento-sdr.service';
 import { SimuladorSdrService } from './simulador-sdr.service';
 
@@ -49,12 +50,13 @@ export class SdrConfiguracaoController {
     private readonly orcamento: OrcamentoSdrService,
     private readonly simulador: SimuladorSdrService,
     private readonly conversas: ConversasSdrService,
+    private readonly pacote: PacoteSdrService,
   ) {}
 
   @Get('configuracao')
   @ApiOperation({
     summary:
-      'Configuração geral (persona, modelo, limites, faixas, regras de passagem), modelos aceitos e se a chave da IA existe',
+      'Configuração geral (persona, modelo, limites, faixas, regras de passagem, follow-up), modelos aceitos e se a chave da IA existe',
   })
   geral() {
     return this.configuracao.geral();
@@ -70,6 +72,36 @@ export class SdrConfiguracaoController {
     return this.configuracao.atualizar(u, dto);
   }
 
+  @Post('pacote/previa')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Confere o pacote do SDR (configuração, artigos e critérios) e devolve o que mudaria, sem gravar (R31.28)',
+  })
+  @ApiBody({ schema: { type: 'object' } })
+  @ApiRespostasDeErro(400, 422)
+  previaDoPacote(
+    @UsuarioAtual() u: UsuarioAutenticado,
+    @Body() corpo: Record<string, unknown>,
+  ) {
+    return this.pacote.previa(u, corpo);
+  }
+
+  @Post('pacote/aplicar')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Aplica o pacote do SDR numa transação só (tudo ou nada; auditado) e devolve o resumo (R31.28)',
+  })
+  @ApiBody({ schema: { type: 'object' } })
+  @ApiRespostasDeErro(400, 422)
+  aplicarPacote(
+    @UsuarioAtual() u: UsuarioAutenticado,
+    @Body() corpo: Record<string, unknown>,
+  ) {
+    return this.pacote.aplicar(u, corpo);
+  }
+
   @Get('canais')
   @ApiOperation({
     summary: 'Canais em que o SDR pode atuar, com o modo de cada um',
@@ -80,15 +112,16 @@ export class SdrConfiguracaoController {
 
   @Put('canais/:canalId')
   @ApiOperation({
-    summary: 'Modo do SDR no canal: DESLIGADO, AUTOMATICO ou SUGESTAO',
+    summary:
+      'Modo do SDR no canal (DESLIGADO, AUTOMATICO ou SUGESTAO) e, no WhatsApp oficial, o template do follow-up fora da janela de 24 h',
   })
   @ApiRespostasDeErro(400, 404, 422)
   modo(
     @UsuarioAtual() u: UsuarioAutenticado,
     @Param('canalId', ParseIdPipe) canalId: string,
-    @Body() dto: DefinirModoDoCanalSdrDto,
+    @Body() dto: AtualizarCanalSdrDto,
   ) {
-    return this.configuracao.definirModo(u, canalId, dto.modo);
+    return this.configuracao.atualizarCanal(u, canalId, dto);
   }
 
   // Base de conhecimento ------------------------------------------------------
@@ -303,6 +336,20 @@ export class SdrConversasController {
     @Param('id', ParseIdPipe) id: string,
   ) {
     return this.conversas.devolver(u, id);
+  }
+
+  @Post('conversas/:id/reiniciar')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Reiniciar a IA: zera os tokens e as mensagens da IA nesta conversa e a IA volta a atender',
+  })
+  @ApiRespostasDeErro(409, 422)
+  reiniciar(
+    @UsuarioAtual() u: UsuarioAutenticado,
+    @Param('id', ParseIdPipe) id: string,
+  ) {
+    return this.conversas.reiniciar(u, id);
   }
 
   @Post('sugestoes/:id/aprovar')

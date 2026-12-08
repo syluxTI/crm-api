@@ -1,4 +1,5 @@
 import { type DynamicModule, Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { AdministracaoModule } from './administracao/administracao.module';
 import { ArquivosHttpModule, ArquivosModule } from './arquivos/arquivos.module';
 import { AtendimentoModule } from './atendimento/atendimento.module';
@@ -30,9 +31,11 @@ import { ImportacaoModule } from './importacao/importacao.module';
 import { GravacaoModule } from './ligacoes/gravacao/gravacao.module';
 import { LigacoesModule } from './ligacoes/ligacoes.module';
 import { TrescPlusModule } from './tresc-plus/tresc-plus.module';
+import { AgendaGoogleModule } from './agenda-google/agenda-google.module';
 import { LogsModule } from './logs/logs.module';
 import { NotificacoesModule } from './notificacoes/notificacoes.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { BancoDaRotaPublicaInterceptor } from './prisma/rota-publica.interceptor';
 import { MonitoramentoModule } from './saude/monitoramento/monitoramento.module';
 import { SaudeModule } from './saude/saude.module';
 import { SdrModule } from './sdr/sdr.module';
@@ -97,6 +100,8 @@ export class AppModule {
         CanaisModule,
         LigacoesModule,
         TrescPlusModule,
+        // G11: Google Agenda e Meet.
+        AgendaGoogleModule,
         GravacaoModule,
         ChatInternoModule,
         // Módulos de negócio (Onda B): importação, disparos, chatbot e automações.
@@ -116,6 +121,10 @@ export class AppModule {
         SdrModule,
         // Onda D: notificações push.
         PushModule,
+      ],
+      // R35.2: rotas públicas falam com o banco como sistema.
+      providers: [
+        { provide: APP_INTERCEPTOR, useClass: BancoDaRotaPublicaInterceptor },
       ],
     };
   }

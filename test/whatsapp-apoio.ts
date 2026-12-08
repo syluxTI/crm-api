@@ -39,6 +39,7 @@ import {
   type EnvioDoTransporte,
   FABRICA_DE_TRANSPORTE,
   type FabricaDeTransporte,
+  type LigacaoDoTransporte,
   type MensagemDoTransporte,
   type MotivoDaQueda,
   type NumeroDaSessao,
@@ -46,10 +47,11 @@ import {
   type SessaoWhatsapp,
 } from '../src/whatsapp/transporte/transporte';
 import { telefoneSimulado } from '../src/whatsapp/transporte/transporte-simulado';
-import type { AppTeste } from './utils';
+import { type AppTeste, servicoComoSistema } from './utils';
 import {
   ambienteDeTeste,
   TOKEN_INTERNO_DE_TESTE,
+  urlDoBancoDeTeste,
 } from './utils/ambiente-teste';
 
 // ---------------------------------------------------------------------------
@@ -60,6 +62,9 @@ export class SessaoRoteirizada implements SessaoWhatsapp {
   readonly enviados: EnvioDoTransporte[] = [];
   readonly digitandos: Array<[string, boolean, boolean]> = [];
   readonly encerramentos: Array<{ sair?: boolean }> = [];
+  readonly recusas: Array<[string, string]> = [];
+  /** Erro para devolver ao recusar uma ligação. */
+  falharRecusa: Error | null = null;
   /** Erro para devolver no próximo envio (ou em todos, com `falharSempre`). */
   falharEnvio: ((envio: EnvioDoTransporte) => Error | undefined) | null = null;
   readonly verificacoes = new Map<
@@ -90,6 +95,20 @@ export class SessaoRoteirizada implements SessaoWhatsapp {
     }
     this.enviados.push(envio);
     return Promise.resolve({ enviadaEm: new Date() });
+  }
+
+  readonly esquecidas: string[] = [];
+
+  esquecerLigacao(idChamada: string): void {
+    this.esquecidas.push(idChamada);
+  }
+
+  rejeitarLigacao(idChamada: string, de: string): Promise<void> {
+    if (this.falharRecusa) {
+      return Promise.reject(this.falharRecusa);
+    }
+    this.recusas.push([idChamada, de]);
+    return Promise.resolve();
   }
 
   verificar(
@@ -126,6 +145,21 @@ export class SessaoRoteirizada implements SessaoWhatsapp {
 
   cair(queda: MotivoDaQueda): void {
     this.ouvinte.aoCair(queda);
+  }
+
+  ligar(
+    ligacao: Partial<LigacaoDoTransporte> & { telefone?: string } = {},
+  ): void {
+    const telefone = ligacao.telefone ?? '5511955554444';
+    this.ouvinte.aoLigacao({
+      idChamada: `CALL${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
+      de: jidDoTelefone(telefone),
+      remetenteJid: jidDoTelefone(telefone),
+      video: false,
+      ocorridaEm: new Date(),
+      ...ligacao,
+      telefone,
+    });
   }
 
   receber(
@@ -272,15 +306,26 @@ export async function criarGatewayIsolado(
   configurarGateway(app);
   await app.init();
   const servidor = app.getHttpServer() as App;
-  const gerenciador = app.get(GerenciadorDeNumeros);
+  // R35.2: chamado direto pelo teste, roda como a fila do gateway rodaria (sistema).
+  const gerenciador = servicoComoSistema(app.get(GerenciadorDeNumeros), {
+    sempreSistema: true,
+  });
   const fila = app.get(FilaService);
-  const prisma = app.get(PrismaService);
+  // R35.1: o dono do banco de teste prepara e confere (o gateway usa o papel da aplicação).
+  const prisma = new PrismaService({
+    ...ambiente,
+    databaseUrl: urlDoBancoDeTeste(),
+  });
+  await prisma.$connect();
   const t = {
     prisma,
     ambiente,
     arquivos,
     fila,
-    get: <T>(token: unknown) => app.get<T>(token as never, { strict: false }),
+    get: <T>(token: unknown) =>
+      servicoComoSistema(app.get<T>(token as never, { strict: false }), {
+        sempreSistema: true,
+      }),
   } as unknown as AppTeste;
 
   return {
@@ -366,6 +411,9 @@ export async function criarGatewayIsolado(
       conversor.miniaturas.splice(0);
       conversor.falharVoz = null;
     },
-    fechar: () => app.close(),
+    fechar: async () => {
+      await app.close();
+      await prisma.$disconnect();
+    },
   };
 }

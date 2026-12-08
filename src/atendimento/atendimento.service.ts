@@ -2,7 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AuditoriaService } from '../auditoria/auditoria.service';
 import { ROTULO_DO_TIPO_DE_CANAL } from '../canais/registro-canais';
 import { ehEmailValido, normalizarEmail } from '../comum/dominio/email';
-import { normalizarTelefone } from '../comum/dominio/telefone';
+import {
+  normalizarTelefone,
+  outraFormaDoCelularBr,
+} from '../comum/dominio/telefone';
 import {
   DadosInvalidosException,
   NaoEncontradoException,
@@ -255,6 +258,7 @@ export class AtendimentoService {
     canalId: string,
     remetente: RemetenteDaEntrada,
     quando: Date = new Date(),
+    opcoes: { comGanchoDeConversaNova?: boolean } = {},
   ): Promise<{ contato: Contato; conversa: Conversa; nova: boolean }> {
     const canal = await tx.canal.findFirst({
       where: { id: canalId, excluidoEm: null },
@@ -281,7 +285,13 @@ export class AtendimentoService {
     let conversa =
       aberta ?? (await this.criarConversa(tx, canal, contato, entrada, quando));
     if (!aberta) {
-      conversa = await this.motor.distribuir(tx, conversa);
+      // Como na mensagem recebida: o SDR com IA (R31) pode ficar com a conversa nova.
+      const decisao = opcoes.comGanchoDeConversaNova
+        ? await this.ganchos.aoCriarConversa(tx, { conversa, canal, contato })
+        : { manterSemResponsavel: false };
+      if (!decisao.manterSemResponsavel) {
+        conversa = await this.motor.distribuir(tx, conversa);
+      }
     }
     if (TIPOS_COM_JANELA_DE_24H.includes(canal.tipo)) {
       const ate = new Date(quando.getTime() + JANELA_DA_META_MS);
@@ -359,6 +369,13 @@ export class AtendimentoService {
         },
         quando,
       );
+      if (status === 'FALHOU') {
+        await this.ganchos.aoFalharSaida(tx, {
+          ...mensagem,
+          status: 'FALHOU',
+          erro: motivo,
+        });
+      }
     });
   }
 
@@ -404,6 +421,39 @@ export class AtendimentoService {
   // -------------------------------------------------------------------------
   // Passos da entrada
   // -------------------------------------------------------------------------
+
+  /**
+   * Contato do telefone na outra forma do celular brasileiro (com ou sem o nono dígito): primeiro
+   * pelo telefone exato (que tem preferência), depois pelo identificador e pelo telefone na outra
+   * forma. Nulo quando o exato já existe (o fluxo normal o acha) ou ninguém tem a outra forma.
+   */
+  private async contatoDaOutraForma(
+    tx: Tx,
+    telefone: string,
+  ): Promise<Contato | null> {
+    const outra = outraFormaDoCelularBr(telefone);
+    if (!outra) {
+      return null;
+    }
+    const exato = await tx.contato.findFirst({
+      where: { excluidoEm: null, telefone },
+      select: { id: true },
+    });
+    if (exato) {
+      return null;
+    }
+    const porIdentificador = await tx.contatoIdentificador.findUnique({
+      where: { tipo_valor: { tipo: 'WHATSAPP', valor: outra } },
+      include: { contato: true },
+    });
+    if (porIdentificador && !porIdentificador.contato.excluidoEm) {
+      return porIdentificador.contato;
+    }
+    return tx.contato.findFirst({
+      where: { excluidoEm: null, telefone: outra },
+      orderBy: { criadoEm: 'asc' },
+    });
+  }
 
   /** Contato do remetente: pelo identificador; senão pelo e-mail/telefone; senão cria. */
   private async resolverContato(
@@ -454,7 +504,10 @@ export class AtendimentoService {
 
     let contato: Contato | null = null;
     if (email || telefone) {
-      contato = await tx.contato.findFirst({
+      // Celular brasileiro com e sem o nono dígito é a mesma pessoa: o WhatsApp costuma mandar o
+      // número sem o 9 e o contato (ou a prospecção) o tem com o 9, ou o contrário.
+      contato = telefone ? await this.contatoDaOutraForma(tx, telefone) : null;
+      contato ??= await tx.contato.findFirst({
         where: {
           excluidoEm: null,
           OR: [

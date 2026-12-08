@@ -1,3 +1,4 @@
+import { ConflitoDto } from './agenda.dto';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   type Prisma,
@@ -25,7 +26,7 @@ export const INCLUSOES_DA_ATIVIDADE = {
   criadoPor: RESUMO_DE_USUARIO,
   concluidaPor: RESUMO_DE_USUARIO,
   encaminhadaDe: RESUMO_DE_USUARIO,
-  contato: { select: { id: true, nome: true } },
+  contato: { select: { id: true, nome: true, telefone: true } },
   empresa: { select: { id: true, nome: true } },
   negocio: {
     select: { id: true, titulo: true, funilId: true, responsavelId: true },
@@ -76,6 +77,14 @@ export class ContatoResumoDto {
 
   @ApiProperty({ example: 'Maria Silva' })
   nome: string;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    example: '5561999990000',
+    description: 'E.164 só com dígitos (para ligar ou abrir o WhatsApp).',
+  })
+  telefone: string | null;
 }
 
 export class EmpresaResumoDto {
@@ -95,6 +104,18 @@ export class NegocioResumoDto {
 
   @ApiProperty({ format: 'uuid' })
   funilId: string;
+}
+
+/** G11 (R6.12): o estado da reunião no Google Agenda. */
+export class SincronizacaoGoogleDto {
+  @ApiProperty({ enum: ['PENDENTE', 'OK', 'ERRO'] })
+  estado: 'PENDENTE' | 'OK' | 'ERRO';
+
+  @ApiPropertyOptional({ nullable: true, type: String })
+  erro: string | null;
+
+  @ApiPropertyOptional({ nullable: true, type: String, format: 'date-time' })
+  em: string | null;
 }
 
 export class AtividadeDto {
@@ -223,6 +244,46 @@ export class AtividadeDto {
   @ApiProperty({ format: 'date-time' })
   criadoEm: string;
 
+  @ApiPropertyOptional({
+    type: [ConflitoDto],
+    description:
+      'R6.9: só ao criar ou editar uma reunião pendente — as outras reuniões pendentes do responsável que se sobrepõem. Aviso: não bloqueia.',
+  })
+  conflitos?: ConflitoDto[];
+
+  @ApiProperty({
+    description:
+      'R6.12 — gerar o link do Google Meet quando o responsável tem a agenda do Google conectada.',
+  })
+  gerarMeet: boolean;
+
+  @ApiProperty({
+    description: 'R6.12 — o Google convida o e-mail do contato.',
+  })
+  convidarContato: boolean;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    example: 'https://meet.google.com/abc-defg-hij',
+  })
+  meetLink: string | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    description: 'O evento no Google Agenda do responsável.',
+  })
+  googleEventoLink: string | null;
+
+  @ApiPropertyOptional({
+    type: SincronizacaoGoogleDto,
+    nullable: true,
+    description:
+      'R6.12 — `null` quando a reunião não vai ao Google (responsável sem agenda conectada ou outro tipo).',
+  })
+  sincronizacao: SincronizacaoGoogleDto | null;
+
   @ApiProperty({ format: 'date-time' })
   atualizadoEm: string;
 
@@ -252,7 +313,11 @@ export class AtividadeDto {
       concluidaPor: resumoDoUsuario(atividade.concluidaPor),
       canceladaEm: iso(atividade.canceladaEm),
       contato: atividade.contato
-        ? { id: atividade.contato.id, nome: atividade.contato.nome }
+        ? {
+            id: atividade.contato.id,
+            nome: atividade.contato.nome,
+            telefone: atividade.contato.telefone,
+          }
         : null,
       empresa: atividade.empresa
         ? { id: atividade.empresa.id, nome: atividade.empresa.nome }
@@ -267,6 +332,17 @@ export class AtividadeDto {
       encaminhadaDe: resumoDoUsuario(atividade.encaminhadaDe),
       encaminhadaEm: iso(atividade.encaminhadaEm),
       criadoEm: atividade.criadoEm.toISOString(),
+      gerarMeet: atividade.gerarMeet,
+      convidarContato: atividade.convidarContato,
+      meetLink: atividade.meetLink,
+      googleEventoLink: atividade.googleEventoLink,
+      sincronizacao: atividade.googleSincronizacao
+        ? {
+            estado: atividade.googleSincronizacao,
+            erro: atividade.googleSincronizacaoErro,
+            em: iso(atividade.googleSincronizadoEm),
+          }
+        : null,
       atualizadoEm: atividade.atualizadoEm.toISOString(),
     };
   }

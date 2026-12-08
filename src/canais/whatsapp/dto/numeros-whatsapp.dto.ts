@@ -15,7 +15,11 @@ import {
   type ValidationOptions,
 } from 'class-validator';
 import { StatusWhatsapp } from '../../../generated/prisma/client';
-import { FAIXAS_DAS_PROTECOES } from '../protecoes';
+import {
+  FAIXAS_DAS_PROTECOES,
+  MENSAGEM_LIGACAO_PADRAO,
+  TAMANHO_MAXIMO_MENSAGEM_LIGACAO,
+} from '../protecoes';
 import type { Area } from '../../../comum/dominio/setores';
 
 /** Tamanho máximo do nome do número (e do canal). */
@@ -106,6 +110,31 @@ export class ProtecoesDoNumeroDto {
   @OpcionalNaoNulo()
   @IsBoolean(MENSAGEM_BOOLEANO)
   limitarRespostas?: boolean;
+
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Recusa na hora as ligações recebidas pelo número (o celular não toca) e registra a ligação na conversa.',
+  })
+  @OpcionalNaoNulo()
+  @IsBoolean(MENSAGEM_BOOLEANO)
+  recusarLigacoes?: boolean;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    type: String,
+    default: MENSAGEM_LIGACAO_PADRAO,
+    maxLength: TAMANHO_MAXIMO_MENSAGEM_LIGACAO,
+    description:
+      'Texto enviado ao contato quando a ligação é recusada. Vazio ou nulo: só recusa, sem mensagem.',
+  })
+  @IsOptional()
+  @IsString(MENSAGEM_TEXTO)
+  @MaxLength(
+    TAMANHO_MAXIMO_MENSAGEM_LIGACAO,
+    maximo(TAMANHO_MAXIMO_MENSAGEM_LIGACAO),
+  )
+  mensagemLigacao?: string | null;
 }
 
 /** Campos comuns de criar e editar. */
@@ -349,6 +378,16 @@ export class ProtecoesAtuaisDoNumeroDto {
 
   @ApiProperty()
   limitarRespostas: boolean;
+
+  @ApiProperty()
+  recusarLigacoes: boolean;
+
+  @ApiProperty({
+    nullable: true,
+    type: String,
+    description: 'Texto enviado ao recusar a ligação (nulo = sem mensagem).',
+  })
+  mensagemLigacao: string | null;
 }
 
 export class PausaDoNumeroDto {
@@ -363,6 +402,47 @@ export class PausaDoNumeroDto {
       'Pausa do gateway (falhas seguidas, limite do WhatsApp, erro grave): sai ao retomar ou ao reconectar pelo CRM.',
   })
   automatica: boolean;
+}
+
+/** G14 (R13.31): ligações pelo CRM no número não oficial. */
+export class LigacoesDoNumeroDto {
+  @ApiProperty({
+    description:
+      'A opção "Fazer e atender ligações pelo CRM" está ligada (a recusa automática não vale).',
+  })
+  ativas: boolean;
+
+  @ApiProperty({ enum: ['DESCONECTADO', 'PAREANDO', 'CONECTADO'] })
+  estado: 'DESCONECTADO' | 'PAREANDO' | 'CONECTADO';
+
+  @ApiProperty({ type: String, nullable: true })
+  telefone: string | null;
+
+  @ApiProperty({ type: String, nullable: true, format: 'date-time' })
+  conectadoEm: string | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Por que o aparelho está desconectado (português).',
+  })
+  motivo: string | null;
+}
+
+/** G14: `GET|POST|DELETE /whatsapp/numeros/:id/ligacoes…` */
+export class EstadoLigacoesDoNumeroDto extends LigacoesDoNumeroDto {
+  @ApiProperty({ format: 'uuid' }) numeroId: string;
+  @ApiProperty({ format: 'uuid' }) canalId: string;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'QR em data URL (PNG) enquanto `PAREANDO`.',
+  })
+  qr: string | null;
+
+  @ApiProperty({ type: String, nullable: true, format: 'date-time' })
+  qrExpiraEm: string | null;
 }
 
 export class NumeroWhatsappDto {
@@ -435,6 +515,13 @@ export class NumeroWhatsappDto {
 
   @ApiProperty({ example: 0 })
   tentativasReconexao: number;
+
+  @ApiProperty({
+    type: () => LigacoesDoNumeroDto,
+    description:
+      'G14 (R13.31): "Fazer e atender ligações pelo CRM" e o estado do aparelho de ligações.',
+  })
+  ligacoes: LigacoesDoNumeroDto;
 
   @ApiProperty({ format: 'date-time' })
   criadoEm: string;

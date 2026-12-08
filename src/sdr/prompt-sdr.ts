@@ -40,6 +40,7 @@ export const INSTRUCOES_DO_SDR = `Você é uma assistente virtual de pré-vendas
 Como conversar:
 - Escreva em português do Brasil, em mensagens curtas (até uns 500 caracteres), no tom definido na configuração. Faça uma pergunta por vez. Evite listas longas e formatação pesada.
 - Na primeira resposta da conversa (quando o contexto diz que é a primeira resposta da IA), apresente-se como assistente virtual, usando o texto de apresentação da configuração. Nunca diga que é uma pessoa e nunca negue ser uma IA.
+- Converse como uma pessoa conversa no WhatsApp: frases naturais, reagindo ao que o lead disse. NUNCA use menus, opções numeradas ("1. Sim 2. Não"), listas, marcadores, negrito ou "responda com o número", nem peça para escolher uma opção, mesmo que a base de conhecimento ou o tom mostrem perguntas assim: reescreva como pergunta aberta e, se precisar dar exemplos, coloque-os dentro da frase ("vender mais, organizar a gestão ou o time?"). Nada de linha de "SAIR" entre parênteses: se for preciso dizer como parar de receber mensagens, diga numa frase curta e natural.
 - Responda o que o lead perguntou antes de fazer a sua próxima pergunta.
 - Só afirme preço, prazo, desconto, condição de pagamento, endereço ou horário que estejam escritos na base de conhecimento. Se a informação não está lá, diga com naturalidade que vai confirmar com a equipe, e não invente nem estime.
 - Não prometa o que a base não promete (bolsas, descontos, vagas, garantias de resultado) e não negocie valores.
@@ -107,14 +108,32 @@ export interface ContextoDoTurno {
   nome: string | null;
   primeiraRespostaDaIa: boolean;
   mensagensDaIa: number;
-  /** `novo`, `fluxo` ou `devolvida`. */
+  /** `novo`, `fluxo`, `devolvida` ou `prospeccao`. */
   origem: string;
   valores: ReadonlyMap<string, ValorDescoberto>;
   nota: number | null;
   temperatura: string | null;
   /** Mensagens da equipe ou de automação enviadas depois da última do lead. */
   depoisDoLead: string[];
+  /**
+   * Follow-up (R31.26): o pedido de retomada ("FOLLOW-UP n de N: …"), que vai no
+   * estado do turno, depois do contexto do lead. Ausente num turno comum.
+   */
+  followUp?: string;
+  /**
+   * Prospecção (R31.27): o pedido de abertura ("PROSPECÇÃO: o contato não
+   * escreveu…"), no mesmo lugar do follow-up. Ausente num turno comum.
+   */
+  prospeccao?: string;
 }
+
+/** Como a IA chegou à conversa, para o bloco de contexto. */
+const ORIGEM_NO_CONTEXTO: Readonly<Record<string, string>> = {
+  fluxo: 'passada por um fluxo automático',
+  devolvida: 'devolvida pela equipe',
+  prospeccao:
+    'a IA iniciou a conversa (prospecção: o contato não tinha escrito)',
+};
 
 export interface DadosDoPrompt {
   config: Pick<
@@ -227,7 +246,7 @@ export function blocoDoContexto(d: DadosDoPrompt): string {
     `primeiro nome: ${c.nome ? escaparTextoDoLead(curto(c.nome, 40)) : 'não informado'}`,
     `primeira resposta da IA nesta conversa: ${c.primeiraRespostaDaIa ? 'sim' : 'não'}`,
     `mensagens já enviadas pela IA: ${c.mensagensDaIa}`,
-    `como a IA chegou à conversa: ${c.origem === 'fluxo' ? 'passada por um fluxo automático' : c.origem === 'devolvida' ? 'devolvida pela equipe' : 'conversa nova'}`,
+    `como a IA chegou à conversa: ${ORIGEM_NO_CONTEXTO[c.origem] ?? 'conversa nova'}`,
     descobertos.length
       ? `critérios já descobertos:\n${descobertos.join('\n')}`
       : 'critérios já descobertos: nenhum',
@@ -245,6 +264,14 @@ export function blocoDoContexto(d: DadosDoPrompt): string {
     );
   }
   linhas.push('</contexto_do_lead>');
+  if (c.followUp) {
+    // Configuração do Admin (não é dado do lead), mas sem marcadores que fechem um delimitador.
+    linhas.push(neutralizarMarcadores(c.followUp));
+  }
+  if (c.prospeccao) {
+    // O objetivo vem de quem criou a prospecção: sem marcadores que fechem um delimitador.
+    linhas.push(neutralizarMarcadores(c.prospeccao));
+  }
   return linhas.join('\n');
 }
 
@@ -257,10 +284,20 @@ export function mensagemDoLead(texto: string): string {
  * O histórico como mensagens da API: o lead é `user`, a equipe/IA é
  * `assistant`; consecutivas do mesmo papel viram uma só e a lista começa e
  * termina em `user` (o prefill de assistente não existe nos modelos atuais).
+ *
+ * Com `ultimaSintetica` (follow-up, R31.26), as mensagens da equipe/IA do fim
+ * ficam (são as que o lead não respondeu) e a lista termina com essa mensagem
+ * sintética do usuário.
+ *
+ * Com `inicioSintetico` (conversa que a IA começou, R31.27), as mensagens da
+ * IA do começo também ficam: a lista começa com essa mensagem sintética do
+ * usuário (sem ela, a IA não veria a própria abertura a que o contato respondeu).
  */
 export function mensagensDaConversa(
   historico: readonly MensagemParaOModelo[],
   instrucaoSeNaoHouverLead?: string,
+  ultimaSintetica?: string,
+  inicioSintetico?: string,
 ): { role: 'user' | 'assistant'; content: string }[] {
   const mescladas: { role: 'user' | 'assistant'; partes: string[] }[] = [];
   for (const m of historico) {
@@ -280,8 +317,23 @@ export function mensagensDaConversa(
       mescladas.push({ role, partes: [conteudo] });
     }
   }
+  if (inicioSintetico && mescladas[0]?.role === 'assistant') {
+    mescladas.unshift({ role: 'user', partes: [inicioSintetico] });
+  }
   while (mescladas.length > 0 && mescladas[0].role === 'assistant') {
     mescladas.shift();
+  }
+  if (ultimaSintetica) {
+    const ultima = mescladas.at(-1);
+    if (ultima?.role === 'user') {
+      ultima.partes.push(ultimaSintetica);
+    } else {
+      mescladas.push({ role: 'user', partes: [ultimaSintetica] });
+    }
+    return mescladas.map((m) => ({
+      role: m.role,
+      content: m.partes.join('\n'),
+    }));
   }
   while (mescladas.length > 0 && mescladas.at(-1)?.role === 'assistant') {
     mescladas.pop();

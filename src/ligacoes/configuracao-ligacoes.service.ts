@@ -1,3 +1,4 @@
+import { lerConfiguracao } from '../canais/whatsapp/protecoes';
 import { Injectable } from '@nestjs/common';
 import { ArquivosService } from '../arquivos/arquivos.service';
 import { AuditoriaService } from '../auditoria/auditoria.service';
@@ -24,6 +25,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { RETENCAO_PADRAO_DIAS } from './gravacao/gravacao.constantes';
 import { CAMPO_DE_CHAMADAS, traduzirErroDeChamada } from './formato-chamadas';
+import { type AcessoMeta } from '../comum/meta/prova-da-chave';
 import { GraphLigacoes } from './graph-ligacoes';
 import type {
   AtualizarConfiguracaoLigacoesDto,
@@ -39,7 +41,8 @@ import {
 
 /** O que as chamadas à Graph precisam de um canal do WhatsApp oficial. */
 export interface CredenciaisDoCanal {
-  token: string;
+  /** Token do canal com a chave secreta do app que o emitiu (`appsecret_proof`). */
+  token: AcessoMeta;
   phoneNumberId: string;
 }
 
@@ -109,14 +112,15 @@ export class ConfiguracaoDeLigacoesService {
 
   /** Token e `phone_number_id` do canal (503 se o canal não pode ser lido). */
   async credenciais(canal: Canal): Promise<CredenciaisDoCanal> {
-    const { token } = await this.segredos.ler<SegredosOficiais>(canal);
+    const { token, appSecret } =
+      await this.segredos.ler<SegredosOficiais>(canal);
     if (!token || !canal.idExterno) {
       throw new ServicoIndisponivelException(
         `O canal "${canal.nome}" não tem o token da Meta configurado.`,
         { motivo: 'canal_sem_token' },
       );
     }
-    return { token, phoneNumberId: canal.idExterno };
+    return { token: { token, appSecret }, phoneNumberId: canal.idExterno };
   }
 
   /** A configuração gravada, ou o padrão para o canal que nunca foi configurado. */
@@ -160,7 +164,36 @@ export class ConfiguracaoDeLigacoesService {
       orderBy: { nome: 'asc' },
       select: { id: true, nome: true },
     });
-    return canais.map((canal) => ({ ...canal, botaoVisivel: true }));
+    const oficiais: CanalParaLigarDto[] = canais.map((canal) => ({
+      ...canal,
+      botaoVisivel: true,
+      provedor: 'WHATSAPP',
+      numeroId: null,
+    }));
+    // G14 (R13.31): números não oficiais com ligações ativas e o aparelho de ligações conectado.
+    const numeros = await this.prisma.whatsappNumero.findMany({
+      where: {
+        ligacoesEstado: 'CONECTADO',
+        canal: { ativo: true, excluidoEm: null },
+      },
+      select: {
+        id: true,
+        configuracao: true,
+        canal: { select: { id: true, nome: true } },
+      },
+    });
+    const naoOficiais: CanalParaLigarDto[] = numeros
+      .filter((numero) => lerConfiguracao(numero.configuracao).ligacoesAtivas)
+      .map((numero) => ({
+        id: numero.canal.id,
+        nome: numero.canal.nome,
+        botaoVisivel: true,
+        provedor: 'WHATSAPP_NAO_OFICIAL',
+        numeroId: numero.id,
+      }));
+    return [...oficiais, ...naoOficiais].sort((a, b) =>
+      a.nome.localeCompare(b.nome, 'pt-BR'),
+    );
   }
 
   async atualizar(

@@ -483,6 +483,79 @@ converteu `LIDER_X` → (`LIDER`, `X`) e `X` → (`MEMBRO`, `X`).
   - DTO do negócio: `primeiraInteracao: {em, tipo, por: {id, nome, avatarUrl}|null} | null`;
     filtro `atendido=true|false` em `GET /negocios` (e no quadro). Tela: "Primeiro
     atendimento" na ficha do detalhe; "Ainda não atendido" quando nulo.
+- **R6.8** Agenda dos times (G12). `GET /atividades/agenda?de&ate&usuarioIds&setorId&tipos`
+  devolve `{usuarios, itens}`. Entram atividades `PENDENTE` e `CONCLUIDA` com horário no
+  período (`ate` exclusivo; no máximo 42 dias, senão 400): a reunião ocupa início–fim; as
+  demais, um bloco de 30 min a partir do vencimento. Canceladas, notas e atividades sem
+  horário ficam de fora. Filtros: pessoas (`usuarioIds`, repetido ou separado por vírgula),
+  setor (`setorId`) e `tipos`.
+- **R6.9** Quem aparece e o que se vê. As **pessoas** seguem a R1.5 (membro: só ele; líder: ele
+  e os liderados diretos; C-level e Admin: todos), só ativas; as **atividades**, a R6.4. Conflito:
+  criar ou mudar o horário/responsável de uma **reunião** devolve, junto com o resultado,
+  `conflitos: [{id, titulo, inicioEm, fimEm}]` — as outras reuniões **pendentes** do responsável
+  que se sobrepõem (encostar não conta; a própria é ignorada). É aviso, nunca bloqueio. A
+  pré-checagem é `GET /atividades/conflitos?responsavelId&inicioEm&fimEm&ignorarId`; a reunião
+  que quem pede não pode ver (R6.4) aparece com o título "Horário ocupado".
+- **R6.10** Horário de trabalho. `Usuario.horarioDeTrabalho` (JSON, opcional) no formato da janela
+  do follow-up do SDR (`{fusoHorario, dias:{"1":[{inicio,fim}]}}`, mesma validação); nulo = padrão
+  seg–sex 08:00–18:00, America/Sao_Paulo. `PATCH /usuarios/:id/horario-de-trabalho` (`null`
+  volta ao padrão): a própria pessoa ou o Admin (outros: 403), auditado em `usuario.atualizado`.
+  O valor em vigor sai em `GET /auth/eu`, nos usuários e na agenda.
+- **R6.11** Agenda do Google (G11). Cada pessoa conecta a **própria** agenda do Google (OAuth 2.0 do
+  usuário, Workspace ou Gmail; nada de conta de serviço) com o app cadastrado pelo Admin em Configurações ›
+  Apps de login (provedor `GOOGLE`: Client ID `…apps.googleusercontent.com` e segredo cifrado; endereço de
+  retorno `…/api/v1/publico/agenda-google/oauth/retorno`). Escopos `openid email profile` +
+  `https://www.googleapis.com/auth/calendar.events`, `access_type=offline`, `prompt=consent`. Rotas da própria
+  sessão: `GET /agenda-google/conexao`, `POST /agenda-google/conexao/iniciar` (422 sem app), `DELETE
+/agenda-google/conexao` (revoga no Google e apaga; os eventos ficam na agenda); `GET
+/agenda-google/usuarios-conectados`; Admin: `GET /agenda-google/conexoes`. O retorno segue a R32.23 (state
+  assinado, de uso único, 10 min, `/retorno-login?app=google&resultado=…`); sem o escopo da agenda (consentimento
+  granular) → `motivo=escopo_negado` e não conecta. O retorno só vale no navegador da **mesma pessoa logada**
+  que pediu (cookie de sessão; senão `motivo=sessao_diferente`, nada gravado). Reconectar com **outra conta
+  Google** não reaproveita o acesso antigo: os eventos do CRM saem da conta antiga, o acesso antigo é revogado e
+  as reuniões vão para a nova. No desligamento (R7.2), depois que as reuniões encaminhadas saem da agenda, a
+  conexão é revogada e apagada (job `agenda-google.encerrar-conexao`); gente inativa não aparece nas listas,
+  nos ocupados nem na saúde. Refresh e acesso cifrados (R10.3); o acesso é renovado
+  sozinho. O Google recusar a renovação (`invalid_grant`), o app sumir ou trocar de ID (com `confirmarTroca`) →
+  estado `RECONECTAR`, motivo em `ultimoErro`, notificação `agenda_google.reconectar` à pessoa e auditoria (ator
+  sistema). A troca de ID revoga os tokens antigos no Google. Só agendas `CONECTADA` de gente ativa contam como
+  uso do app (R32.22): com só `RECONECTAR`, o Admin pode remover o app.
+- **R6.12** Reunião → evento. A reunião (`REUNIAO` com início e fim) cujo responsável tem a agenda `CONECTADA`
+  vira evento na agenda principal dele: título, descrição (contato, negócio, responsável, link do CRM e a
+  descrição da atividade), início/fim no fuso do horário de trabalho do responsável (R6.10),
+  `extendedProperties.private.crmAtividadeId` e id próprio (`<id da atividade sem hífens>v<versão>`: o insert
+  repetido não duplica). Campos da atividade: `gerarMeet` (padrão sim: `conferenceData.createRequest`
+  `hangoutsMeet`, `requestId` = id + versão) e `convidarContato` (padrão não: convida o e-mail do contato com
+  `sendUpdates=all`; sem e-mail, ignorado). O convidado fica guardado: desmarcar o convite ou trocar o contato
+  tira só ele (com aviso) e preserva os convidados que a pessoa pôs no Google; cancelar com convidado avisa
+  (`sendUpdates=all`). Mudar nome/e-mail do contato, anonimizá-lo (R4.6) ou mudar o título do negócio
+  re-sincroniza as reuniões que estão no Google. A resposta traz `meetLink`, `googleEventoLink` e `sincronizacao
+{estado: PENDENTE|OK|ERRO, erro, em}` (nula quando nada vai ao Google). Tudo por fila
+  (`agenda-google.sincronizar-reuniao`, um job por atividade, que lê o estado atual): criar, editar (patch só
+  quando o conteúdo muda), trocar o responsável (apaga da agenda antiga e cria na nova; também no
+  desligamento, R7.3), cancelar ou deixar de ser reunião (apaga; reabrir cria de novo), concluir (o evento
+  fica). Falha passageira (429, 5xx, rede) tenta de novo com espera (até 5 vezes; `PENDENTE` com o erro);
+  recusa vira `ERRO`; agenda do responsável em `RECONECTAR` → `ERRO` até reconectar (ao conectar, as reuniões
+  pendentes futuras da pessoa vão para a agenda). Salvar a atividade nunca falha por causa do Google.
+  `POST /atividades/:id/google/sincronizar` tenta de novo (422 se não é reunião ou se o responsável não tem
+  agenda). O Meet em criação (`pending`) é conferido de novo a cada 5 s (até 6 vezes), e editar nesse meio-tempo não
+  pede outro. Evento apagado na agenda pela pessoa (volta `cancelled`) é restaurado na próxima alteração
+  (`status: confirmed`). A falha de um job antigo não sobrescreve o resultado de um mais novo.
+- **R6.13** Google → CRM: só **horários ocupados**. Os eventos da agenda principal das pessoas conectadas
+  (`events.list`, `singleEvents`; o escopo `calendar.events` não dá `freeBusy`) entram em `GET
+/atividades/agenda` como `ocupados: [{tipo: 'OCUPADO_GOOGLE', usuarioId, inicioEm, fimEm, diaInteiro,
+titulo}]` — `titulo` só para o dono da agenda — e nos conflitos (R6.9) como `{tipo: 'OCUPADO_GOOGLE', id:
+'google:…', titulo: 'Ocupado (Google)'}` (o dono vê o título). Não entram: cancelados, criados pelo CRM,
+  "Disponível" (`transparent`), recusados pela pessoa, local de trabalho e aniversários; dia inteiro ocupa (do
+  início ao fim do dia no fuso da pessoa), salvo se "Disponível" — sem `transparency` vale `opaque`. Cache de 5 minutos por pessoa e período. Google fora
+  do ar: a agenda e os conflitos saem sem os ocupados dela, com `googleIndisponivel: true`. Na pré-checagem de
+  conflito, o Google só é consultado para responsável ativo que quem pede vê e período de até 42 dias (mais:
+  400). Eventos do Google
+  não viram atividades.
+- **R6.14** Onde o Meet aparece: `meetLink` nas respostas de atividade, nos itens da agenda (R6.8) e na linha do
+  tempo (R3.5). Não há variável de reunião nos modelos de mensagem (as variáveis são de conversa, R12).
+- **R6.15** Saúde do sistema (R27): `painel.google {appConfigurado, conectados, reconectar,
+errosDeSincronizacao, ultimosErros}` e o alerta (aviso) `google_reconectar` enquanto alguém precisa reconectar.
 
 ## 7. Desligamento e encaminhamento
 
@@ -819,6 +892,19 @@ Cada cenário vira um teste automatizado contra um Postgres real.
 - **R12.17** **Desligamento (R7):** as conversas em aberto de quem sai vão para o mesmo
   destinatário dos outros itens, com o histórico, um aviso em cada conversa e uma
   notificação com o total.
+- **R12.19** **Começar pelo contato:** o botão de WhatsApp do contato (e do negócio, da
+  atividade e do quadro) busca a conversa em aberto dele no WhatsApp
+  (`GET /atendimento/conversas?contatoId=…&status=ABERTA&status=PENDENTE&tipoCanal=WHATSAPP&tipoCanal=WHATSAPP_OFICIAL`,
+  mais recente primeiro): se existe, abre essa; se não, começa uma pela rota da R12.16.
+  No WhatsApp oficial a primeira mensagem é um template aprovado (R28.4): a lista vem de
+  `GET /atendimento/canais/:id/templates`, no formato dos templates da conversa, com a
+  janela fechada e um aviso; canal que não usa templates devolve `suportado=false` e lista
+  vazia; canal inexistente, 404. Quem não usa o Atendimento não vê a lista (403). Contato
+  sem telefone: 422 (`sem_destino`); texto livre no oficial: 422 (`apenasTemplate`).
+  A janela oferece só os canais de WhatsApp ativos e conectados: `GET /atendimento/canais`
+  traz `conectado` (WhatsApp: número `CONECTADO` no gateway; oficial: sem erro registrado;
+  outros canais: `null`). A atividade traz o telefone do contato para o botão só aparecer
+  quando há para onde mandar.
 - **R12.18** **Métricas para o BI:** por período (padrão 30 dias, máximo 1 ano), geral,
   por fila, por canal e por pessoa — conversas novas, tempo da primeira resposta, tempo de
   resolução, cumprimento do SLA, satisfação (média e respostas), mensagens enviadas e
@@ -863,6 +949,57 @@ Cada cenário vira um teste automatizado contra um Postgres real.
   falso (QR de mentira, conexão em segundos, status enviada → entregue → lida, telefones
   terminados em `0000` sem WhatsApp, injeção de mensagens recebidas). Para
   desenvolvimento, testes e demonstração — nunca com número real.
+- **R13.30** **Ligações no WhatsApp não oficial:** o canal não transporta o áudio; a ligação
+  (voz ou vídeo, uma por id de chamada; grupos e chamadas do próprio número são ignorados)
+  é só **registrada**. O gateway publica o evento `ligacao` e a API, como "WhatsApp"
+  (SISTEMA) e de forma idempotente por (canal, chamada) — a chave é o `idExterno`
+  `ligacao:<id>` do aviso de sistema —, acha ou cria o contato e a conversa
+  (como na ligação da API oficial), grava o aviso na conversa ("Ligação de voz|vídeo
+  recebida pelo WhatsApp às HH:MM…", metadados `ligacaoWhatsapp`), sobe a conversa na lista
+  e avisa o responsável (sem responsável: líderes do setor da fila; sem líder: Admins) com a
+  notificação `ligacao.perdida`. Não cria `Ligacao`, não dispara turno do SDR e não conta
+  como resposta do contato. **Configuração por número** (só o Admin; auditada, como as
+  proteções): `recusarLigacoes` (padrão desligado: o celular toca) e `mensagemLigacao`
+  (até 1000 caracteres; padrão "Olá! Por aqui não atendemos ligações…"; vazio = só recusa).
+  Com a recusa ligada o gateway chama o `rejectCall` (falha vira `rejeitada: false`, sem
+  derrubar nada) e a API manda a mensagem como saída automática, sem autor — exceto para
+  contato em opt-out (R4.6).
+- **R13.31** **Ligações pelo CRM no WhatsApp não oficial (G14):** opção por número "Fazer e atender
+  ligações pelo CRM" (só o Admin; `configuracao.ligacoesAtivas`, auditada em
+  `whatsapp.ligacoes_ativadas|desativadas`). Ligar a opção pareia um **segundo aparelho** do número
+  no serviço `ligacoes-wa` (QR em `GET|POST /whatsapp/numeros/:id/ligacoes[/parear]`, tempo real
+  `whatsapp.ligacoes`; estado `ligacoes_estado` DESCONECTADO|PAREANDO|CONECTADO). Com a opção ligada
+  e o aparelho CONECTADO, a ligação de **voz** não é recusada pela R13.30 nem gera o aviso dela:
+  vira uma `Ligacao` com provedor `WHATSAPP_NAO_OFICIAL` e segue a R29 (toca para os atendentes como
+  a do oficial, **45 s** de toque, o primeiro a atender leva; toque esgotado ou recusa de todos
+  recusam no WhatsApp; ninguém livre = PERDIDA `sem_atendente` **sem** recusar — o celular continua
+  tocando; atendida no celular = `deixou_de_tocar` `atendida_no_celular` e EM_ANDAMENTO sem
+  atendente; recusada no celular = PERDIDA `recusada_no_celular`). Vídeo continua na R13.30. Não
+  conta permissão nem limites da Meta e não manda a mensagem automática de perdida. Ligar
+  (`POST /ligacoes` com `canalId` do número, sem SDP): CHAMANDO → TOCANDO → EM_ANDAMENTO →
+  ENCERRADA; sem WhatsApp no telefone = FALHOU `sem_whatsapp` (422), serviço fora = FALHOU
+  `servico_indisponivel` (503). O serviço manda eventos a `POST /interno/ligacoes-wa/eventos`
+  (token `LIGACOES_WA_TOKEN_INTERNO`, idempotentes por número+chamada+tipo); a API comanda o serviço em
+  `LIGACOES_WA_URL_INTERNA`. Áudio: WebSocket `/api/v1/ligacoes/:id/audio-ao-vivo`, só o atendente da
+  ligação ativa (PCM16 mono 16 kHz, quadros de 20 ms), repassado byte a byte ao serviço. Em produção
+  sem o token o recurso fica desligado (a API sobe com aviso). Serviço SIMULADO (mesmo contrato) para
+  testes e o ambiente dos agentes: `node dist/ligacoes/nao-oficial/simulador/main.js`.
+  **Motor real (WhatsApp Web):** o `ligacoes-wa` abre o WhatsApp Web num Chromium headless **por número**
+  (perfil persistente em `LIGACOES_WA_DADOS/numeros/<numeroId>`; reabre sozinho os números com sessão ao
+  reiniciar; `DELETE` desconecta o aparelho no WhatsApp, fecha o Chrome e apaga o perfil). Pareamento pelo QR
+  do WhatsApp Web (renova sozinho; sem leitura em 5 min fecha e volta a DESCONECTADO); telefone do aparelho lido
+  do próprio WhatsApp Web; voltar ao QR depois de conectado = desconectado pelo celular (DESCONECTADO,
+  desvinculado, perfil apagado). Ligações lidas do modelo interno de chamadas da página: só **voz 1:1** vai ao
+  CRM (vídeo e grupo ficam com a R13.30), **uma por número** (a segunda recebida é ignorada e toca só no
+  celular; ligar ocupado = 409), recebida cujo telefone não se resolve (LID sem mapeamento) não vai ao CRM (log
+  `[whatsapp-web]`). Atender/recusar/desligar por clique nos botões da ligação; ligar pela função interna do
+  WhatsApp Web, que antes confere se o telefone tem WhatsApp (sem = 422 `sem_whatsapp`); se a chamada não
+  aparecer em 15 s, 422 `whatsapp_recusou`. Atendida no celular = `ligacao.atendida {por: celular}` e, quando
+  some da página, `encerrada {noCelular: true}`. Chrome caído no meio = `encerrada {motivo: falha}` e o Chrome
+  reabre sozinho. Áudio: script injetado captura a voz do cliente no WebAudio da página (reamostrada para
+  16 kHz) e troca o microfone por um de 16 kHz alimentado pelo WebSocket (fila de até 0,5 s; mudo do atendente
+  é do navegador do CRM). Tudo o que depende do WhatsApp Web por dentro fica em
+  `motor-whatsapp-web/whatsapp-web.ts`.
 
 ## 17. Canais: chat do site, e-mail, Instagram e Messenger (R14)
 
@@ -909,6 +1046,19 @@ Cada cenário vira um teste automatizado contra um Postgres real.
   redirecionamento), com limite de tamanho, e não são baixados de novo numa nova
   tentativa; os enviados vão por link assinado da API. Numa mensagem com anexo e texto, a
   parte que já chegou ao contato não é reenviada.
+- **R14.10** **Prova da chave secreta (`appsecret_proof`):** toda chamada à Graph API da Meta feita
+  com **token de acesso** leva `appsecret_proof` (HMAC-SHA256 do token com a chave secreta do app que o
+  emitiu, em hexadecimal), para o app da Meta poder ligar "Exigir chave secreta do aplicativo". Vale para
+  o WhatsApp oficial (mensagens, mídia, templates, número e ligações, R28/R29), o Instagram e o Messenger
+  (R14.7) e o Facebook Lead Ads (R32.14: páginas, formulários, assinatura, leads e reconciliação), sempre com a
+  chave do app **da própria conexão** (canal ou conexão do Facebook; no token de página colado, o app
+  informado). O token continua só no cabeçalho `Authorization`; a prova vai na query (GET, POST e DELETE).
+  Ficam sem prova, por não usarem token de acesso: a troca do código do OAuth (`client_secret`), a conferência
+  do par ID + segredo (token de app `id|segredo`, R32.22) e o download do arquivo na CDN da Meta (a URL
+  devolvida pelo `GET /{media_id}`, que já vem assinada pela Meta). **Conexão sem a chave secreta guardada:**
+  a chamada segue sem a prova (como antes) e a API registra um aviso, sem dados sensíveis, no máximo a cada
+  10 minutos; com a opção ligada na Meta, essa conexão deixaria de funcionar. O ponto único é
+  `src/comum/meta/prova-da-chave.ts`.
 
 ## 18. Chat interno da equipe (R15)
 
@@ -2509,7 +2659,10 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
   `ENCERRADA`); **só `ATIVA` deixa a IA agir**. A decisão "A IA assumiu" fica registrada. As mesmas
   condições (opt-out, contato excluído, responsável humano, negócio aberto no Comercial ou no CS, negócio
   ganho no Comercial) valem quando o **fluxo do chatbot** chama a IA (R31.13): fora delas o passo não tem
-  efeito, e o estado `QUALIFICADA` ou `DESQUALIFICADA` nunca é reaberto pelo fluxo (só "Devolver").
+  efeito, e o estado `QUALIFICADA` ou `DESQUALIFICADA` nunca é reaberto pelo fluxo (só "Devolver"). A IA
+  também entra numa conversa que **ela mesma começa**, pela **prospecção** (R31.27): o contato não escreveu, a
+  conversa nasce sem responsável com o SDR `ATIVA` no automático, origem `prospeccao`, e as condições da R31.27
+  (as daqui, menos a do responsável humano, e mais algumas) são conferidas na prévia e de novo na hora do envio.
 - **R31.2** **Turno.** Cada mensagem do lead vira um job (`sdr.turno`) com a **espera de agrupamento** da
   configuração (padrão 8 s): o job junta as mensagens do lead ainda não atendidas e, se o lead ainda está
   escrevendo, espera a janela fechar (no máximo 6 adiamentos). **Uma execução por conversa por vez:** a trava
@@ -2563,13 +2716,18 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
   automático a conversa é **distribuída pela fila** (rodízio ou menor carga; o escolhido é notificado) e o
   lead recebe a resposta da IA (ou a **mensagem de passagem** da configuração, quando a IA não foi chamada).
   Estado `PASSADA_HUMANO`; evento `sdr.passou_para_humano`.
+- **R31.2a** **Conversa humanizada (07/12/2026).** As instruções fixas do SDR proíbem menus, opções numeradas,
+  listas e "responda com o número", mesmo que a base de conhecimento ou o tom os mostrem: a IA reescreve como
+  pergunta aberta, com exemplos dentro da frase. Continua se apresentando como assistente virtual e nunca nega ser IA.
 - **R31.7** **Humano e IA.** No **automático**, quando uma pessoa **envia mensagem** na conversa, **assume**
   (botão "Assumir" ou o "Assumir" do Atendimento) ou **transfere**, a IA para (`HUMANO`, com quem assumiu); o
   turno que estava pensando é **descartado** (os tokens contam). Um fluxo de chatbot ou automação que passa a
   conversa à equipe a põe em `PASSADA_HUMANO`. No modo sugestão, escrever só torna a sugestão obsoleta.
   **"Devolver para a IA"** (de `HUMANO`, `PASSADA_HUMANO` ou `DESQUALIFICADA`; exige canal ligado e chave) põe a
   conversa de volta em `ATIVA` (origem `devolvida`) e, no automático, a devolve à fila sem responsável; a IA
-  responde as mensagens do lead ainda sem resposta.
+  responde as mensagens do lead ainda sem resposta. **"Reiniciar a IA"** (as mesmas exigências; vale também em
+  `ATIVA`) faz o mesmo e ainda **zera os contadores da conversa** (tokens e mensagens da IA), para a conversa que
+  parou no limite por conversa da R31.8. O orçamento do mês não muda (ele soma as decisões).
 - **R31.8** **Custo.** Cada turno grava, no **registro de decisões**, os tokens de entrada, saída e cache,
   o modelo e a versão da base; o estado da conversa soma os tokens. Limites (configuráveis): tokens por conversa
   (padrão 200 000), mensagens da IA por conversa (padrão 30) e **orçamento mensal de tokens** (padrão 5 000 000,
@@ -2640,10 +2798,14 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
   canal e sem gravar nada no contato (não há contato, conversa nem mensagem): a tela manda a conversa até aqui e
   os valores descobertos, e recebe resposta, critérios (aceitos ou recusados, com o motivo), nota, temperatura,
   a ação conferida (e por que a pedida foi trocada) e os tokens. Os tokens entram no registro (marcados como
-  simulador) e no orçamento.
+  simulador) e no orçamento. Com `followUp: { tentativa, configuracaoFollowUp? }` simula um follow-up (R31.26):
+  a conversa termina numa mensagem da IA, a configuração da tela (opcional, as partes ausentes vêm da salva; `ativo`
+  não importa) é validada como no salvar, `IA` chama o Claude com o mesmo pedido do follow-up e `TEXTO` devolve o texto
+  com as variáveis do contato de exemplo ("Maria Silva") e zero tokens; a resposta traz `followUp: { tentativa,
+  total, modo }` (nulo num turno comum).
 - **R31.21** **Auditoria e linha do tempo.** **Toda decisão** da IA é auditada (`sdr.turno`, `sdr.assumiu`,
   `sdr.lead-qualificado`, `sdr.lead-desqualificado`, `sdr.passou-humano`, `sdr.humano-assumiu`, `sdr.devolvida`,
-  `sdr.bloqueio`, `sdr.falha`, ator `IA`) e fica no registro de decisões com o **motivo** (título curto, motivo,
+  `sdr.bloqueio`, `sdr.falha`, `sdr.follow-up` (R31.26), ator `IA`) e fica no registro de decisões com o **motivo** (título curto, motivo,
   resumo, resposta, critérios com o que foi aceito, nota, temperatura, modelo, versão da base, tokens). A
   conversa mostra essa linha do tempo; o Admin lê o registro todo em `GET /sdr/decisoes`.
 
@@ -2662,10 +2824,18 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
   qualificadas, desqualificadas, passadas para a equipe, primeira resposta da IA (média e mediana, só no modo
   automático), qualificadas que viraram negócio ganho, **conversão para o Comercial** (ganhos sobre
   qualificadas do período; sem qualificadas, sem valor), IA atendendo agora e **custo em tokens** (total e por
-  conversa em que a IA agiu; o simulador não conta). Tabelas: `porCanal`, `porDia` e `passagensPorMotivo`
-  (pedido do lead, assunto sensível, baixa confiança, reclamação, sem avanço, limite da conversa, orçamento,
-  janela de 24 h, opt-out, canal ou IA indisponível, fluxo, falha da IA, outro; a categoria é gravada na
-  decisão). Qualificadas, desqualificadas e passadas contam pelo dia da decisão; atendidas, pelo início da
+  conversa em que a IA agiu; o simulador não conta), **follow-ups enviados** (`followUpsEnviados`: decisões
+  `FOLLOW_UP` com envio, no período) e **responderam ao follow-up** (`responderamAoFollowUp`: conversas em que o
+  lead escreveu depois de um follow-up enviado no período) (R31.26), e da **prospecção pela IA** (R31.27):
+  **contatos prospectados** (`prospectados`: itens enviados no período), **responderam à prospecção**
+  (`responderamProspeccao`: desses, os que escreveram depois da primeira mensagem) e **qualificados pela
+  prospecção** (`qualificadosProspeccao`: desses, os que a IA já qualificou), com a tabela `porProspeccao` (`id`,
+  `nome`, `enviados`, `responderam`, `qualificados`, `taxaDeResposta`); as conversas que a IA começou contam em
+  "atendidas" mas ficam **fora da primeira resposta da IA**, e o cartão de **tokens**, sem filtro de área, pessoa,
+  canal ou fila, soma também as decisões sem conversa (aberturas descartadas ou com falha). Tabelas: `porCanal`, `porDia`,
+  `porProspeccao` e `passagensPorMotivo` (pedido do lead, assunto sensível, baixa confiança, reclamação, sem avanço, limite da
+  conversa, orçamento, janela de 24 h, opt-out, canal ou IA indisponível, fluxo, falha da IA, sem resposta ao
+  follow-up (`sem_resposta`), outro; a categoria é gravada na decisão). Qualificadas, desqualificadas e passadas contam pelo dia da decisão; atendidas, pelo início da
   atuação da IA; tokens, pelo dia de cada turno. **Quem vê:** a visibilidade das conversas (R12), como o
   painel Atendimento — Admin e C-level tudo, líder e membro de Comercial e CS o que veem nas conversas,
   **Marketing não vê** (403); o **custo em tokens** (cartões e colunas) só aparece para Admin e C-level.
@@ -2673,12 +2843,250 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
   atendeu ou atende, em qualquer situação; `false` = nunca atendeu), `sdrModo` (`AUTOMATICO`, `SUGESTAO`) e
   `sdrSituacao` (`ATIVA`, `HUMANO`, `PASSADA_HUMANO`, `QUALIFICADA`, `DESQUALIFICADA`, `ENCERRADA`; lista
   separada por vírgula), sempre dentro do que a pessoa vê (R12); o total da página respeita o filtro.
+- **R31.26** **Follow-up** (fatia G4, pedido do usuário em 02/12/2026; ajuda `docs/ajuda/sdr-follow-up.md`). Quando
+  o lead para de responder, a IA retoma a conversa sozinha, na sequência que o Admin configurou. **Desligado por
+  padrão** (manda mensagem a lead real) e **só no modo `AUTOMATICO`** com o SDR `ATIVA`: no modo sugestão, quem cuida
+  da conversa decide.
+  - **Configuração** (`PUT /sdr/configuracao`, campo `followUp`; só o Admin, auditada antes/depois como a R31.15).
+    Cada parte enviada (`ativo`, `tentativas`, `horario`, `aoTerminar`) substitui a atual. **Tentativas** (1 a 5, em
+    ordem): `esperaMinutos` de 5 a 43 200 (30 dias) — a 1ª conta da **última mensagem da IA** sem resposta do lead,
+    cada seguinte conta da anterior — e o `modo`: `IA` (o Claude escreve seguindo a `instrucao`, de 3 a 600
+    caracteres, com o histórico, a persona e a base de conhecimento) ou `TEXTO` (texto fixo de 2 a 1000 caracteres
+    com as variáveis das respostas rápidas; `usuario.nome` e `usuario.primeiroNome` são a assistente; não gasta
+    tokens). **Horário** (`horario.tipo`): `QUALQUER`, `CANAL` (o horário de atendimento do canal; sem horário =
+    qualquer hora) ou `PROPRIO` (a `janela`, no formato do horário do canal); fora dele, a tentativa espera a próxima
+    abertura. **Ao terminar** (`aoTerminar`): depois de `esperaMinutos` (5 a 43 200) sem resposta à última
+    tentativa, a `acao` — `MANTER` (deixar com a IA), `ENCERRAR` (padrão: resolve a conversa como sistema, **sem**
+    pesquisa de satisfação, com o aviso "Conversa resolvida pela IA: o lead não respondeu ao follow-up.", o
+    evento `conversa.resolvida` e a auditoria de ator `IA`; o SDR fica `ENCERRADA` e, se o lead escrever de novo, a
+    conversa é nova e a IA assume pela R31.1), `PASSAR_EQUIPE` (passa com o resumo, **sem** mensagem ao lead,
+    categoria `sem_resposta`) ou `DESQUALIFICAR` (motivo "O lead não respondeu ao follow-up.", evento
+    `sdr.lead_desqualificado`). O "ao terminar" não manda mensagem e não espera horário. Erros de validação: **422**
+    com `detalhes.campos` (`followUp.tentativas`, `followUp.tentativas.N.esperaMinutos|modo|instrucao|texto`,
+    `followUp.horario`, `followUp.aoTerminar.esperaMinutos|acao`); variável desconhecida também é 422.
+  - **Template do WhatsApp oficial** (`PUT /sdr/canais/:canalId`, campo `templateFollowUp`, `null` remove):
+    `{ nome, idioma, variaveis?: { corpo: string[] } }`, com as mesmas `{{…}}` nas variáveis do corpo. Só em canal
+    `WHATSAPP_OFICIAL` (senão 422); ao salvar, o template precisa existir **aprovado** no canal, sem mídia nem
+    variáveis no cabeçalho e nos botões, com um valor por variável do corpo (senão 422). `GET /sdr/canais` devolve o
+    template de cada canal oficial (nulo nos outros).
+  - **Agendamento.** Toda mensagem que a IA **envia** no automático deixando a conversa `ATIVA` (resposta comum —
+    inclusive a que responde ao lead depois de "Devolver" —, o turno de apresentação do fluxo e o próprio follow-up)
+    recomeça a sequência: `follow_up_enviados = 0` e `follow_up_proximo_em` = agora + a espera da 1ª tentativa,
+    ajustada ao horário (caindo fora dele, vai para a próxima abertura com uma variação de 0 a 10 minutos, para os
+    envios da abertura não saírem todos juntos). Desligado, nada é agendado. **Toda mudança de situação** (pessoa
+    assumiu, passada, qualificada, desqualificada, encerrada, devolvida, chamada pelo fluxo) zera o agendamento — um
+    gatilho no banco garante, então "Devolver" nunca dispara um follow-up vencido. "Devolver" sozinho **não agenda
+    nada**: com o lead calado, a sequência só recomeça quando a IA enviar a próxima mensagem. **Mudar a configuração
+    do follow-up vale para o que já está marcado:** ao salvar, todo agendamento em aberto vence na hora e a execução
+    recalcula o vencimento pela configuração atual (base: a última mensagem da IA, ou a última tentativa não enviada,
+    mais a espera da próxima tentativa com o horário, ou a do "ao terminar"); se ainda não venceu, só reagenda.
+  - **Varredura** (`sdr.follow_up.varredura`, todo minuto): reivindica, num `UPDATE … RETURNING` atômico com
+    `FOR UPDATE SKIP LOCKED`, até 50 estados `ATIVA` no automático com o vencimento no passado, zera o vencimento e
+    enfileira o `sdr.turno` com `followUp: { tentativa, reivindicadoEm, situacaoDesde }` na mesma transação. Duas
+    varreduras nunca pegam a mesma conversa. Na fila, o turno do lead tem **prioridade maior** que o follow-up: quem
+    acabou de escrever não espera os follow-ups que venceram juntos.
+  - **Execução** (com a trava da conversa, relendo o estado; trava ocupada = volta ao agendamento em 30 s). Não faz
+    nada se: o estado não está `ATIVA` no automático; a situação mudou desde a reivindicação (`situacao_desde`
+    diferente: um job antigo não vale depois de "Devolver"); algo reagendou depois da reivindicação; `enviados + 1`
+    não é a tentativa; o follow-up foi desligado; há mensagem do lead depois de `processadoAte` ou depois da última
+    da IA; uma pessoa da equipe escreveu depois da última mensagem da IA; há fluxo de chatbot em andamento; outra
+    mensagem da IA saiu depois da reivindicação. Em **todo** caminho de saída do job (inclusive a falha passageira
+    que o refaz), se há mensagem do lead ainda não atendida, o turno comum é enfileirado. **Vencimento pela
+    configuração atual** ainda no futuro: reagenda e sai. **Fora do horário**, reagenda para a próxima abertura (com
+    a variação de 0 a 10 minutos). **Tentativa além do total** (a última
+    ficou sem resposta, ou o Admin reduziu a lista): o "ao terminar". Última mensagem da IA que ficou `FALHOU` (por
+    exemplo, a abertura da prospecção, R31.27): não retoma. **Bloqueios** (os do turno, sem a mensagem de
+    passagem: o lead sumiu): janela de 24 h fechada no WhatsApp oficial com `templateFollowUp` → envia o template
+    como `IA`, sem chamar o Claude, e ele conta como a **última** tentativa; janela fechada sem template (ou no
+    Instagram e no Messenger), orçamento, limite de tokens ou de mensagens → não envia, registra `BLOQUEIO`
+    "Follow-up não enviado: …" e aplica o "ao terminar" na hora; opt-out, canal desativado, SDR desligado no canal e
+    IA sem chave → passa para a equipe sem mensagem, como no turno. **`TEXTO`**: envia o texto com as variáveis
+    (texto vazio depois das variáveis não sai). **`IA`**: o estado do turno (bloco de sistema fora do cache) ganha
+    "FOLLOW-UP n de N: o lead não responde desde <data e hora>; instrução do Admin: <instrução>. Escreva só a
+    mensagem de retomada…"; o histórico mantém o que a IA disse por último e a última mensagem do usuário é a
+    sintética `[o lead não respondeu à última mensagem]`; a API **ignora os critérios** devolvidos. Resposta
+    **vazia**, **outra ação** que não `continuar` (o texto foi escrito para passar à equipe ou desqualificar) ou
+    **vazamento** (R31.9, que aqui também confere a instrução da tentativa e a frase fixa do pedido de follow-up):
+    a tentativa **não sai** — decisão `BLOQUEIO` "Follow-up n não enviado: <motivo>" com os tokens, a tentativa conta
+    como usada e a próxima é agendada (ou o "ao terminar", se era a última). Falha da IA segue a R31.11 (refaz;
+    esgotada, passa para a equipe **sem** a mensagem de passagem).
+  - **Depois do envio:** decisão `FOLLOW_UP` ("Follow-up n de N enviado", ou "… enviado como template"), auditoria
+    `sdr.follow-up` (ator `IA`) com os tokens; `mensagensIa + 1` (conta no limite da conversa, **não** em
+    `mensagensSemAvanco`); `follow_up_enviados = n`; o próximo vencimento (a próxima tentativa com horário, ou, depois
+    da última, o "ao terminar" sem horário); aviso `sdr.atualizado` (motivo `follow_up`). Se o lead (ou uma pessoa)
+    escreveu enquanto a IA escrevia, a retomada é **descartada** como no turno (R31.2), com os tokens contados, e o
+    turno comum responde. Na transação do envio a API confere de novo o que valia antes da chamada: o follow-up
+    ligado, o horário (fechou → descarta e reagenda para a próxima abertura), o opt-out e a janela do canal (ou,
+    no template, a marcação "não contatar por WhatsApp" e o opt-out de marketing): se mudou, descarta e a varredura
+    reavalia na hora (template, "ao terminar" ou passagem sem mensagem, pela regra). "Ao terminar" aplicado: decisão `FOLLOW_UP` "Sem resposta depois de N follow-ups: <desfecho>"
+    (ou a decisão do efeito: passagem ou desqualificação).
+  - **Estado na conversa** (`GET /sdr/conversas/:id`): `followUp: { enviados, total, proximoEm, proximaAcao:
+    'TENTATIVA' | 'AO_TERMINAR', aoTerminar }` quando há algo agendado (IA atendendo no automático, follow-up
+    ligado); senão `null`. A linha do tempo mostra o tipo `FOLLOW_UP`.
+  - **LGPD (R4.6):** nada novo do lead além das mensagens e decisões; anonimizar apaga a `resposta` das decisões
+    `FOLLOW_UP` como as do `TURNO`.
+
+- **R31.27** **Prospecção pela IA** (fatia G6, pedido do usuário em 02/12/2026; ajuda `docs/ajuda/sdr-prospeccao.md`).
+  O SDR **inicia a conversa** pelo WhatsApp com contatos da base que não escreveram: um a um (o botão do contato
+  ou do negócio) ou em lote (seleção da lista de contatos, ou um **segmento**, o mesmo dos Disparos). A IA manda
+  mensagem sozinha a quem não pediu contato: nada sai em duplicidade, acima dos limites, fora do horário ou para
+  quem ficou inelegível. Código: `ProspeccoesSdrService` (rotas), `EnvioDeProspeccaoSdr` (varredura e envio),
+  `ElegibilidadeDaProspeccao` e as funções puras de `src/sdr/prospeccao.ts`.
+  - **Quem usa.** Criar, pausar, retomar e cancelar: **Admin e líderes** (o líder, nas prospecções que vê). Ver:
+    Admin e C-level todas; o líder, as da **área dele** (a área de quem criou) e as **próprias**. Membro: **403** em
+    todas as rotas; C-level: 403 ao criar e nas ações. A prospecção de outra área responde **404** (não revela que
+    existe). Os contatos são de todos (matriz §12): o líder prospecta qualquer contato, e o segmento só filtra pelos
+    funis que ele vê (R5.9). A **elegibilidade lê negócios e conversas de todas as áreas** (contexto de sistema do
+    banco, R35.2): o líder do Marketing não prospecta um cliente do Comercial mesmo sem ver o funil dele. Os
+    limites gerais ficam na configuração do SDR (só o Admin): `prospeccao: { limiteDiarioPorCanal (1 a 1000,
+    padrão 60), intervaloMinimoDias (0 a 365, padrão 30; 0 = sem intervalo, o contato pode ser prospectado mais de uma vez no dia) }` em `PUT /sdr/configuracao` (422 com
+    `detalhes.campos`, como o follow-up; auditada antes/depois).
+  - **Canais.** Só `WHATSAPP` (número `CONECTADO` e não pausado) e `WHATSAPP_OFICIAL` (sem erro registrado), com o
+    **SDR em `AUTOMATICO`** no canal e a chave da IA configurada. Fora disso, **422** com o motivo
+    (`detalhes.motivo = canal_nao_serve`); Instagram, Messenger, chat do site e e-mail não iniciam conversa.
+    `GET /sdr/canais-de-prospeccao`: os canais que servem, com `limiteDiario`, `enviadosHoje` e `restanteHoje`
+    (todas as prospecções somadas) e o `modoAbertura`; `GET /sdr/canais-de-prospeccao/:canalId/templates`: os
+    templates aprovados do oficial (para quem não usa o Atendimento, como o líder do Marketing).
+  - **Abertura.** **WhatsApp** (`modoAbertura = IA`): a IA **escreve** a primeira mensagem a partir do **objetivo**
+    (10 a 600 caracteres), pelo mesmo pedido `turno_sdr` (persona, critérios e base em cache); o estado do turno
+    (bloco de sistema fora do cache) diz "PROSPECÇÃO: o contato não escreveu; você inicia a conversa. Objetivo: …",
+    com as regras (apresentar-se como assistente virtual da empresa, dizer por que está entrando em contato,
+    mensagem curta, uma pergunta só, sem preço, dizer que pode pedir para não receber mais mensagens, ação
+    `continuar` e critérios vazios). A última mensagem do usuário é a sintética
+    `[início da prospecção: o contato ainda não escreveu]`; só o **primeiro nome** do contato vai ao modelo; numa
+    conversa reaproveitada, o histórico dela vai antes. A API **ignora os critérios**; resposta **vazia**, com
+    **outra ação** ou com **vazamento** (R31.9, também do objetivo e da frase fixa do pedido): nada sai, o item fica
+    `FALHOU` (`motivo = resposta_da_ia`) e os tokens contam. **WhatsApp oficial** (`modoAbertura = TEMPLATE`): um
+    **template aprovado** escolhido na criação (`{ nome, idioma, variaveis?: { corpo } }`, validado como o
+    `templateFollowUp`: aprovado, sem mídia nem variáveis no cabeçalho e nos botões, um valor por variável do
+    corpo, com as variáveis `{{contato.*}}`); sem template, ou com `modoAbertura` diferente do canal, 422; template
+    no WhatsApp comum, 422. A IA assume quando o contato responder. Nos turnos seguintes, a abertura fica no
+    histórico (precedida da mesma mensagem sintética) e o contexto diz que a IA iniciou a conversa.
+  - **Elegibilidade** (na prévia, na criação e **de novo na hora do envio**, com o contato travado): quem não passa
+    vira item `IGNORADO` com o código (`motivo`) e o texto em português: `excluido`, `sem_telefone` (nem telefone nem
+    identificador do WhatsApp do canal), `opt_out` (R4.6), `nao_contatar_whatsapp` (R24.7), `cliente` (negócio ganho
+    no Comercial), `negocio_aberto` (Comercial ou CS), `ia_ja_atende` (SDR `ATIVA` em outra conversa aberta),
+    `conversa_com_pessoa` (conversa aberta com responsável, com o SDR em outra situação ou com fluxo do chatbot em
+    andamento — em **qualquer** canal), `conversa_aguardando` (conversa aberta sem responsável em que o contato
+    **espera a equipe**: `aguardandoDesde` preenchido, ou uma entrada depois da última saída — "O contato escreveu e
+    está esperando resposta da equipe.") e `prospectado_recentemente` (item enviado nos últimos
+    `intervaloMinimoDias`). **Ter responsável na equipe não impede a prospecção** (decisão de 02/12/2026: quase todo
+    contato tem o responsável de quem o criou ou importou); o lead qualificado segue a R31.5 (rodízio). A entrada
+    (R31.1) continua barrando o contato com responsável. A conversa aberta **no canal** sem responsável, sem SDR, sem
+    fluxo e sem o contato esperando é **reaproveitada**; com a conversa travada, na transação do envio, a API confere
+    de novo que ninguém da equipe está nela e que o contato não escreveu esperando resposta.
+  - **Em lote** (`POST /sdr/prospeccoes`): nome (3 a 120), canal, objetivo, modo de abertura, template (oficial),
+    público — `contatoIds` (1 a 2000, sem repetição) ou `segmento` (até 5000 contatos; acima, 422) —, `limitePorDia`
+    (1 a 500, padrão 40), intervalo aleatório entre envios (`intervaloMinimoSegundos`/`intervaloMaximoSegundos`, de
+    30 a 3600, padrão 120 a 300), `horarioEnvio` no formato de `horario.ts` (padrão: qualquer horário, todos os dias, 00:00–24:00, desde 07/12/2026,
+    em São Paulo; inválido, 400) e `inicioEm` opcional (até 90 dias: fica `AGENDADA`). Os itens são montados na
+    criação (`@@unique([prospeccaoId, contatoId])`); sem nenhum elegível, 422 com os ignorados por motivo.
+    **Prévia** (`POST /sdr/prospeccoes/previa`): total, elegíveis, ignorados por motivo, amostra de 5 (os elegíveis
+    primeiro; só nome e telefone mascarado) e a estimativa (`estimativaMinutos` até o fim previsto, pelo limite do
+    dia, o limite do canal e o horário).
+  - **Limites.** Por prospecção (`limitePorDia`) e **por canal**, somando todas as prospecções
+    (`limiteDiarioPorCanal`), no dia de São Paulo; atingido, a prospecção espera a abertura do dia seguinte (com
+    uma variação de até 10 minutos). O intervalo é sorteado a cada envio; a varredura roda a cada minuto (intervalo
+    abaixo de 60 s volta por um job agendado). No **WhatsApp comum**, conta também o **limite diário do número**
+    (R13, com o aquecimento): o que o gateway já enviou hoje (atendimento, IA e campanhas), os destinatários de
+    campanha em envio e as mensagens de saída pendentes no canal, como nos Disparos; no limite, a abertura espera a
+    próxima abertura do horário no dia seguinte (o gateway a adiaria para a madrugada). A abertura leva um **prazo**
+    (`metadados.naoEnviarDepoisDe`: o fim da janela de envio aberta, nunca depois da meia-noite de São Paulo), que
+    o adaptador passa ao gateway (`naoEnviarDepoisDe` no pedido de envio): passado o prazo — número no limite,
+    pausado ou desconectado —, a mensagem fica `FALHOU` em vez de ser adiada ou segurada.
+    `GET /sdr/canais-de-prospeccao` traz `restanteHoje` (o menor entre a prospecção e o número) e `restanteNoNumero`.
+  - **Situações:** `AGENDADA`, `EM_ANDAMENTO`, `PAUSADA`, `CONCLUIDA`, `CANCELADA`; itens `PENDENTE`, `ENVIANDO`,
+    `ENVIADO`, `IGNORADO`, `FALHOU`, `CANCELADO`. Pausar e cancelar valem **na hora** (a abertura que a IA estiver
+    escrevendo não sai); cancelar marca os pendentes (e o em envio) como `CANCELADO`; retomar confere o canal de novo
+    (422 se ainda não serve) e mantém o intervalo e o limite do dia; ação na situação errada, 409. Termina
+    (`CONCLUIDA`) quando não sobra pendente.
+  - **Envio** (varredura `sdr.prospeccao.varredura` a cada minuto: começa as agendadas, devolve a `PENDENTE` o item
+    de um envio que caiu no meio, enfileira `sdr.prospeccao.enviar` das vencidas): o job **reserva** a prospecção
+    (`UPDATE … RETURNING` com o vencimento: um envio por vez, o repetido não faz nada); confere canal, orçamento
+    (modo IA), horário e limites; **reivindica um item `PENDENTE` de forma atômica** (`FOR UPDATE SKIP LOCKED`);
+    confere a elegibilidade; no modo IA chama o Claude **fora** da transação; numa transação (prospecção e item
+    travados, travas do contato e do canal) confere **de novo** a situação da prospecção, a reivindicação, o canal,
+    o horário, os limites e a elegibilidade (e, no template, a marcação "não contatar" e o opt-out); só então cria ou
+    reaproveita a conversa (fila padrão do canal, **sem responsável**, auditoria `conversa.criada` com
+    `iniciadaPelaIa`, evento `conversa.criada`), cria o `SdrConversa` (`ATIVA`, `AUTOMATICO`, origem `prospeccao`,
+    `prospeccaoId`), registra `ASSUMIU` ("A IA iniciou a prospecção") e `TURNO` (com os tokens), envia como `IA`
+    pelo `enviarComoIa` (texto ou template), agenda o follow-up como em qualquer mensagem da IA (R31.26), marca o
+    item `ENVIADO` (com a conversa e a mensagem) e audita `sdr.prospeccao.enviada` (ator `IA`). Se algo mudou, nada
+    sai: o item volta a `PENDENTE` (horário, limite, prospecção pausada) ou fica `IGNORADO` (elegibilidade), e os
+    tokens contam numa decisão sem conversa (sem o texto, LGPD).
+  - **Falhas.** Falha passageira da IA: o item volta para depois (5 min × tentativa); na **3ª**, `FALHOU`
+    (`falha_da_ia`). Erro que se repetiria, `FALHOU` na hora. Chave recusada, **orçamento esgotado**, canal
+    desconectado, desativado ou fora do automático, template que deixou de estar aprovado: **pausa** a prospecção
+    com o motivo (`pausaMotivo`) e avisa quem criou (notificação `sdr.prospeccao_pausada`, auditoria
+    `sdr.prospeccao.pausada` com `automatica: true`). Uma falha no item não para a prospecção. **A abertura que
+    falha no canal** (número sem WhatsApp, prazo vencido no gateway, falha definitiva; pelo gancho
+    `aoFalharSaida` do Atendimento, na transação que marca a mensagem `FALHOU`): o item vira `FALHOU` (`envio`,
+    com o erro), o SDR fica `ENCERRADA` com o agendamento do follow-up zerado (decisão `BLOQUEIO`) e a conversa que
+    a prospecção abriu (sem mensagem antes da abertura) é resolvida pelo sistema, **sem pesquisa**; a conversa
+    reaproveitada fica aberta. O follow-up (R31.26) também não retoma quando a última mensagem da IA ficou `FALHOU`.
+  - **Individual** (`POST /sdr/prospeccoes/contato`, `{ contatoId, canalId, objetivo, template?, horarioEnvio? }`):
+    uma prospecção de 1 contato com o nome "<contato> — <data>". Contato que não pode ser prospectado: **422** com o
+    texto do motivo (`detalhes.motivo`), nada é criado. Envia **na hora** se o horário e o limite do canal deixam (sem
+    o intervalo entre envios, mas conta no limite por canal e no do número); senão, responde quando vai sair.
+    Resposta (201): `{ prospeccao, item, enviada, previstoPara, motivoDaEspera, aviso, jaExistia }`. **Clique
+    repetido** (idempotente): se o contato já tem item `PENDENTE` ou `ENVIANDO` neste canal numa prospecção que
+    ainda corre, a resposta é esse item, com **200** e `jaExistia: true`, sem criar outra (dois cliques ao mesmo
+    tempo: uma trava por contato e canal; o segundo recebe o do primeiro). Se a prospecção dele é de outra área, 409.
+  - **Depois do envio** o SDR segue normal: a resposta do contato vira turno na mesma conversa (R31.2–R31.7,
+    R31.26), e o `sdr.lead_qualificado` leva `origem: 'prospeccao'` e o `prospeccaoId` (o evento também leva a
+    origem nas outras entradas). "Respondeu" = há mensagem de entrada na conversa depois do envio (calculado na
+    leitura). A abertura não grava a "primeira resposta da IA" (o contato não esperava nada).
+  - **Pedido para não receber mais** (R4.6). Na conversa de origem `prospeccao`, quando a mensagem do contato é
+    uma palavra de saída dos Disparos (sozinha, sem acento nem caixa) ou uma frase como "não quero receber", "pare
+    de mandar", "não me mandem mais", "me tira da lista", "descadastrar": o **opt-out** é aplicado na hora, **sem
+    chamar a IA** (auditoria `contato.atualizado` com `regra: 'R4.6'` e `origem: 'prospeccao'`, evento
+    `contato.atualizado`), a IA se despede ("Tudo bem! Você não vai mais receber mensagens nossas por aqui…") e
+    passa a conversa para a equipe (categoria `opt_out`): a IA para. Se a IA mesma passa a conversa com a
+    categoria de opt-out ("pediu para parar", como manda o prompt), o opt-out também é aplicado; a resposta dela já
+    foi a despedida. A categoria `opt_out` do BI passa a reconhecer "pediu para parar" e "não quer mais receber".
+  - **Lista e detalhe.** `GET /sdr/prospeccoes` (`status` com vírgulas, `canalId`, paginada) com o resumo e as
+    contagens (`total`, `pendentes`, `enviados`, `ignorados`, `falharam`, `cancelados`, `responderam`,
+    `qualificados`) e as ações permitidas **para quem consulta** (`acoes`: o C-level recebe tudo `false`);
+    `GET /sdr/prospeccoes/:id` com os campos da prospecção, os ignorados por motivo e os itens paginados (contato com
+    o telefone mascarado, situação, motivo, enviado em, próxima tentativa, respondeu, situação, nota e temperatura do
+    SDR, conversa). `POST /sdr/prospeccoes/:id/pausar|retomar|cancelar`.
+  - **Auditoria:** `sdr.prospeccao.criada`, `.pausada`, `.retomada` e `.cancelada` (ator: quem agiu; a pausa
+    automática, o sistema) e `sdr.prospeccao.enviada` por item (ator `IA`).
+  - **LGPD (R4.6):** a prévia e as listas mostram só o nome e o telefone mascarado; a exportação do titular traz as
+    prospecções em que o contato entrou (`sdr.prospeccoes`); anonimizar apaga a resposta das decisões como já é feito.
+
+- **R31.28** **Pacote do SDR** (fatia G9, pedido do usuário em 04/12/2026; ajuda `docs/ajuda/configuracoes-sdr-ia.md`,
+  seção "Importar pacote"). O Admin aplica pela tela, de uma vez, um arquivo JSON (até 1 MB) com a configuração,
+  os artigos e os critérios do SDR: `{ configuracao, artigos[{titulo, conteudo}], criterios[{chave, rotulo, instrucao,
+  tipo, opcoes, alvo, campo, peso, obrigatorio, ordem}], criteriosDoModeloParaInativar[chave], artigosParaInativar[titulo] }`
+  (tudo opcional; `versao` é só anotação). Código: `PacoteSdrService` (rotas) e `src/sdr/pacote-sdr.ts` (leitura e resumo).
+  - **Rotas (só Admin, como `PUT /sdr/configuracao`; os outros papéis recebem 403).** `POST /sdr/pacote/previa` confere
+    tudo e devolve o resumo **sem gravar**; `POST /sdr/pacote/aplicar` grava e devolve o mesmo resumo. Resumo:
+    `configuracao.alteracoes[{campo, antes, depois}]` (textos longos cortados em 80 caracteres), `artigos` e
+    `criterios` com `novos[]`, `atualizados[]`, `inativados[]` e `mantidos` (quantos já existentes não mudaram) e `avisos[]`.
+  - **Validação única.** A estrutura segue os DTOs de `/sdr/configuracao`, `/sdr/artigos` e `/sdr/criterios`; o conteúdo
+    (follow-up, destino do critério, opções, limites de 100 artigos e 30 critérios, faixas) passa pelas **mesmas operações**
+    do serviço de configuração (a prévia executa tudo e desfaz a transação). Erro de pacote é **400** dizendo onde está
+    (`criterios[3].peso: …`, `configuracao.followUp.…`); título repetido, chave repetida e item que está ao mesmo tempo na
+    lista e na lista a inativar também são 400. Campos que o pacote não conhece são **ignorados** e viram avisos.
+  - **Aplicar é tudo ou nada**, numa transação. Configuração: grava os campos enviados (o `followUp` inteiro inclusive).
+    Artigos: casa pelo **título** (sem diferença de maiúsculas nem de espaços nas pontas); o existente tem o conteúdo
+    atualizado e é **reativado** (cada mudança gera versão, como na edição normal); o novo nasce ativo; os de
+    `artigosParaInativar` ficam **inativos** (rascunho); os demais não mudam. Critérios: casa pela **chave**; o existente
+    é atualizado por inteiro e ativado; o novo é criado; os de `criteriosDoModeloParaInativar` ficam inativos; a ordem
+    final é a do pacote (empate pela posição na lista), com os demais critérios depois, na ordem em que estavam. Nome
+    não encontrado em uma lista de inativar vira aviso.
+  - **Idempotente:** aplicar o mesmo pacote de novo não cria nem muda nada (2ª vez: tudo vazio no resumo).
+  - **Auditoria:** um registro `sdr.pacote-aplicado` ("SDR: pacote aplicado …") com o resumo, sem os textos longos
+    (mais os registros normais de cada artigo e critério alterado).
+  - Limite do texto "tom" da persona passou de 400 para **600** caracteres (o pacote da Bee tem 450).
 
 ### Matriz de acesso — SDR com IA
 
 | Recurso | Admin | C-level | Líder | Membro | Marketing |
 | --- | --- | --- | --- | --- | --- |
-| Configurar (geral, canais, base, critérios, orçamento), simulador, uso e registro de decisões (R31.15–R31.21) | ✓ | — | — | — | — |
+| Configurar (geral, canais, base, critérios, orçamento, follow-up e template do follow-up), simulador, uso e registro de decisões (R31.15–R31.21, R31.26) | ✓ | — | — | — | — |
+| Importar pacote (prévia e aplicar, R31.28) | ✓ | — (403) | — (403) | — (403) | — (403) |
 | Estado do SDR na conversa, linha do tempo, "Assumir" e "Devolver para a IA" (R31.7) | todas | todas | as que vê (R12) | as que vê | — (403) |
 | Aprovar ou descartar a sugestão (R31.3) | todas | todas | as que vê | as que vê | — |
 | Cartão de qualificação do contato e do negócio (R31.14) | ✓ | ✓ | como as telas | como as telas | como as telas |
@@ -2687,6 +3095,9 @@ cliente e a mesma chamada do assistente (R25). Nos testes e no ambiente dos agen
 | Painel SDR do BI (R31.24) | ✓ (com custo em tokens) | ✓ (com custo em tokens) | o que vê nas conversas, sem custo | o que vê nas conversas, sem custo | — (403) |
 | Webhook de saída `sdr.*` e gatilho de automação (R31.22, R31.23) | webhooks: só Admin | — | automação conforme R19 | — | — |
 | Filtro "atendidas pela IA" na lista de conversas (R31.25) | todas | todas | as que vê | as que vê | — (403) |
+| Prospecção pela IA: criar (lote e individual), prévia, pausar, retomar e cancelar (R31.27) | ✓ | — (403) | ✓ (as que vê) | — (403) | líder: como o líder; membro: 403 |
+| Prospecção pela IA: ver lista, detalhe e canais de prospecção (R31.27) | todas | todas | as da área e as próprias | — (403) | líder: como o líder; membro: 403 |
+| Limites gerais da prospecção (`prospeccao` em `/sdr/configuracao`, R31.27) | ✓ | — | — | — | — |
 
 Regras da matriz (testadas por papel no cenário 307): as rotas de **configuração** (`/sdr/configuracao`,
 `canais`, `artigos`, `criterios`, `campos-disponiveis`, `uso`, `decisoes`, `simulador`) respondem **403** a
@@ -2766,6 +3177,116 @@ esquema, a qualificação (tipos, nota, temperatura, ação conferida) e o promp
 313. Janela fechada com orçamento esgotado: a mensagem de passagem não é enviada (R31.10).
 314. Transações simultâneas acima dos 80% notificam o Admin uma vez só (R31.8).
 315. LGPD: a exportação traz o que o SDR guarda; o motivo da IA não fica no título nem na auditoria (R31.9, R4.6).
+
+### Cenários de aceitação (G4, follow-up do SDR)
+
+Continuam a numeração (até o 416); cada um tem teste automatizado ("cenário N" no nome) em
+`test/sdr-follow-up.e2e-spec.ts`; a validação, o cálculo do próximo envio e o pedido ao modelo têm testes de unidade
+em `src/sdr/follow-up.spec.ts`.
+
+417. A resposta da IA agenda o follow-up (estado `followUp` na conversa); desligado ou no modo sugestão, nada é
+     agendado e a varredura não pega (R31.26).
+418. Só o Admin configura o follow-up; validação 422 por campo (espera, modo, instrução, variável desconhecida,
+     tentativas, horário, ação) e auditoria antes/depois (R31.26, R31.15).
+419. A sequência inteira: tentativa pela IA (pedido com "FOLLOW-UP", mensagem sintética e critérios ignorados), texto fixo com variáveis e sem tokens, decisões e auditoria `sdr.follow-up` como `IA`, e
+     o "ao terminar" `MANTER`; o lead volta e a sequência recomeça (R31.26).
+420. Horário próprio e do canal: fora dele a tentativa espera a próxima abertura (com a variação de até 10 minutos);
+     canal sem horário = qualquer hora (R31.26).
+421. O lead responde depois da reivindicação: a tentativa não sai e a sequência recomeça depois da resposta da IA
+     (R31.26).
+422. Assumir, Devolver e uma pessoa que escreve zeram o agendamento; "Devolver" não dispara follow-up vencido (R31.26,
+     R31.7).
+423. "Ao terminar" `ENCERRAR`: conversa resolvida como sistema, sem pesquisa, com o aviso, o evento e a auditoria de
+     ator `IA`; o lead volta e a IA atende a conversa nova (R31.26, R31.1).
+424. "Ao terminar" `PASSAR_EQUIPE` (sem mensagem, categoria `sem_resposta`) e `DESQUALIFICAR` (com o evento) (R31.26).
+425. Janela de 24 h fechada: no WhatsApp oficial vai o template configurado (validado ao salvar: inexistente, não
+     aprovado, com mídia, variáveis, outro tipo de canal) e conta como a última; sem template não envia e aplica o
+     "ao terminar" (R31.26, R31.10).
+426. Opt-out passa para a equipe sem mensagem; orçamento esgotado não envia e aplica o "ao terminar" (R31.26, R31.8).
+427. O lead escreve enquanto a IA escreve o follow-up: a retomada é descartada com os tokens contados e a IA responde
+     ao lead (R31.26, R31.2).
+428. A varredura não duplica: duas ao mesmo tempo reivindicam uma vez; o job repetido e o job de outra tentativa não
+     enviam (R31.26).
+429. Simulador do follow-up pela IA e por texto fixo, com a configuração da tela, tentativa além do total (422) e só
+     o Admin (R31.26, R31.20).
+430. BI: follow-ups enviados, leads que responderam e "Sem resposta ao follow-up" nas passagens; anonimizar apaga o
+     texto dos follow-ups (R31.26, R31.24, R4.6).
+431. Um job de follow-up reivindicado antes de "Devolver" não envia (a situação mudou); nem um agendamento que sobrou
+     depois de uma pessoa escrever ao lead (R31.26).
+432. Falha passageira da IA no follow-up enquanto o lead escreve: o job deixa o turno comum na fila, a IA responde ao
+     lead e o job refeito não envia (R31.26, R31.11).
+433. A IA pede outra ação ou repete a instrução da tentativa (ou a frase fixa do pedido, também no simulador): a
+     tentativa não sai, conta como usada e a próxima segue o calendário (R31.26, R31.9).
+434. Na fila `sdr.turno`, o turno do lead tem prioridade maior e roda antes do follow-up que venceu antes (R31.26).
+435. Mudar as esperas vale para o que já está marcado: ao salvar, a varredura recalcula e só reagenda o que não
+     venceu; o que já passou sai (R31.26).
+436. Enquanto a IA escreve: follow-up desligado ou janela fechada descartam a retomada (tokens contados) e a regra
+     reavalia na hora; o template não sai para contato marcado "não contatar por WhatsApp" (R31.26, R4.6).
+
+### Cenários de aceitação (G6, prospecção pela IA)
+
+Continuam a numeração (até o 436); cada um tem teste automatizado ("cenário N" no nome) em
+`test/sdr-prospeccao.e2e-spec.ts`; a elegibilidade, o ritmo, o horário, os limites e o pedido ao modelo têm testes de
+unidade em `src/sdr/prospeccao.spec.ts`.
+
+437. Só Admin e líderes criam e conduzem; C-level vê tudo e não cria; o líder vê as da área e as próprias (a de outra
+     área é 404); membro 403 em tudo; a criação é auditada com a pessoa (R31.27).
+438. Só WhatsApp com o SDR automático e conectado serve (422 com o motivo no modo sugestão, desconectado, chat do
+     site; template no WhatsApp comum); a lista de canais traz o que sobra hoje; a configuração geral é do Admin e
+     validada (R31.27).
+439. Prévia com elegíveis (o contato com responsável entra), ignorados por motivo, amostra com o telefone mascarado e estimativa; o líder do Marketing
+     não prospecta cliente do Comercial; público por segmento dentro do que o líder vê (R31.27, R5.9).
+440. Envio pela IA: conversa sem responsável, SDR ativo de origem prospecção, `ASSUMIU` e `TURNO` com tokens, pedido
+     com "PROSPECÇÃO", o objetivo, só o primeiro nome e a mensagem sintética; auditoria `enviada` como `IA`; um de
+     cada vez no intervalo; termina sozinha (R31.27).
+441. WhatsApp oficial: a primeira mensagem é o template aprovado (sem chamar o Claude); template ausente, pendente ou
+     modo de abertura errado é 422; a marcação "não contatar por WhatsApp" fica de fora (R31.27).
+442. Limite por dia da prospecção e por canal (todas somadas): o resto espera o dia seguinte; a individual respeita
+     o limite do canal e diz quando sai (R31.27).
+443. Fora do horário de envio nada sai e a prospecção espera a próxima abertura; horário inválido é 400 (R31.27).
+444. Pausar, retomar e cancelar valem na hora, com auditoria e 409 na situação errada; pausar enquanto a IA escreve
+     não deixa a abertura sair (R31.27).
+445. Quem ficou inelegível entre a criação e o envio (opt-out) ou enquanto a IA escrevia (negócio no CS) não recebe
+     nada; os tokens contam sem o texto; contato que a IA já atende fica de fora de outra prospecção (R31.27).
+446. O contato responde: turno do SDR na mesma conversa, com a abertura no histórico, e qualificação com
+     `origem: 'prospeccao'` no evento; a exportação do titular traz a prospecção (R31.27, R31.5, R4.6).
+447. Com o follow-up ligado, a abertura agenda a 1ª tentativa (R31.27, R31.26).
+448. Sem duplicidade: dois jobs da mesma prospecção enviam uma vez; duas prospecções com o mesmo contato, ao mesmo
+     tempo, mandam uma mensagem só (R31.27).
+449. Falha passageira da IA tenta de novo e, na 3ª, `FALHOU`; outra ação falha o item; chave recusada pausa e avisa
+     quem criou (R31.27, R31.11).
+450. Individual: envia na hora; contato que não pode ser prospectado é 422 com o motivo; fora do horário diz quando
+     sai (R31.27).
+451. BI do SDR: prospectados, responderam, qualificados e a tabela por prospecção; a lista traz as mesmas contagens
+     e filtra por situação (R31.27, R31.24).
+452. Ter responsável não impede a prospecção (o qualificado segue a R31.5); quem espera resposta da equipe fica de
+     fora (`conversa_aguardando`), também se escrever na conversa enquanto a IA escreve (R31.27).
+453. Número do WhatsApp no limite do dia: a abertura espera o dia seguinte; a que sai leva o prazo da janela, que o
+     adaptador passa ao gateway; no gateway, prazo vencido ou limite com prazo hoje é `FALHOU`, não madrugada
+     (R31.27, R13; o lado do gateway em `test/whatsapp-gateway.e2e-spec.ts`).
+454. A abertura que falha no canal: item `FALHOU`, SDR encerrado sem follow-up, conversa resolvida sem pesquisa; o
+     follow-up não retoma mensagem da IA que não saiu (R31.27, R31.26).
+455. O contato pede para não receber mais (frase, sem chamar a IA; ou a passagem "pediu para parar" da IA): opt-out
+     auditado, despedida e a IA para (R31.27, R4.6).
+456. BI: a prospecção fica fora da primeira resposta da IA (a abertura não a grava) e os tokens das aberturas
+     descartadas contam no cartão sem filtro (R31.27, R31.24).
+457. As ações da prospecção seguem o papel de quem consulta: o C-level recebe tudo `false` (R31.27).
+458. Individual com clique repetido (em sequência e ao mesmo tempo): 200 com o item que já existe, sem criar outra
+     prospecção nem mandar duas mensagens (R31.27).
+
+### Cenários de aceitação (G9, pacote do SDR)
+
+Continuam a numeração (até o 474); cada um tem teste automatizado ("cenário N" no nome) em
+`test/sdr-pacote.e2e-spec.ts` (pacotes reais em `test/fixtures/pacote-sdr-*.json`); a leitura, o resumo e os erros por
+caminho têm testes de unidade em `src/sdr/pacote-sdr.spec.ts`.
+
+475. A prévia valida e resume (configuração, artigos e critérios novos, atualizados e inativados, avisos) sem gravar nem auditar (R31.28).
+476. Aplicar cria, atualiza e inativa: versão nova do artigo, artigo reativado, ordem dos critérios do pacote, auditoria sem texto longo (R31.28).
+477. Aplicar duas vezes: a segunda não cria nem altera nada (R31.28).
+478. Pacote inválido é 400 com o caminho do erro (`criterios[1].peso`) e nada muda (R31.28).
+479. Erro no meio da aplicação (follow-up inválido; critério com destino inválido) desfaz tudo (R31.28).
+480. Só o Admin usa as duas rotas; os outros papéis recebem 403 e nada muda (R31.28).
+481. Os pacotes reais da Bee e da BRL passam pela prévia e aplicam sem erro, e a segunda aplicação não traz nada novo (R31.28).
 
 ---
 
@@ -3524,3 +4045,111 @@ confirmam com a conta real (lista no fim desta seção). Eventos de tempo real e
 7. Erros do 3C+ (não ocioso, sem campanha, token inválido, indisponível) viram mensagens claras e nunca 401 (R34.5).
 8. Líder envia negócios ao discador (pela tela ou em massa) e vê o relatório de importados e filtrados; membro recebe 403 (R34.6).
 9. Ligação recebida avisa o vendedor com o contato e os negócios; número desconhecido avisa "novo contato" (R34.7).
+
+## 47. Segurança do banco (R35)
+
+Pedido em 11/11/2026 ("temos RLS?"), decidido em 12/11 (Onda U, fatia U1): a aplicação deixa
+de falar com o banco como superusuário e a RLS do PostgreSQL vira a **segunda barreira** das
+tabelas principais. A API continua sendo a primeira: ela aplica todas as regras (R1–R34); o
+banco só impede que um erro da API (uma consulta sem filtro, um id trocado) leia ou altere o
+que a pessoa não veria.
+
+- **R35.1** **Papéis.** Dois papéis no PostgreSQL:
+  - **dono** (`BANCO_USUARIO`, o superusuário do container): só as migrations e a manutenção,
+    pela `DATABASE_URL_MIGRACAO`. Também cria e acerta o papel da aplicação na subida
+    (`node dist/banco/preparar-banco.js`, rodado pelo `docker-entrypoint.sh` depois do
+    `prisma migrate deploy`). A URL do dono e a senha do papel não chegam aos processos Node.
+  - **aplicação** (`BANCO_APP_USUARIO`, padrão `crmbrl_app`, senha `BANCO_APP_SENHA`):
+    `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION`; só `SELECT`,
+    `INSERT`, `UPDATE` e `DELETE` nas tabelas, uso das sequências e das funções, nada de DDL
+    nem `TRUNCATE`; na **auditoria (`eventos_auditoria`) só `SELECT` e `INSERT`** (UPDATE e
+    DELETE dão "permissão negada", além do gatilho da R3.3); nas migrations do Prisma, só
+    leitura. Privilégios padrão cobrem as tabelas das migrations seguintes, e a preparação
+    roda de novo a cada subida (idempotente). O esquema do pg-boss (`pgboss`) é do papel da
+    aplicação (ele cria as filas e as partições); a aplicação não cria esquemas (a fila só o
+    cria quando não existe, no modo compatível).
+  - A senha vai ao banco já como verificador SCRAM-SHA-256 (o texto não chega ao servidor nem
+    a log) e precisa ter 16+ caracteres só com letras, dígitos e `. _ ~ -` (vai na URL; use
+    `openssl rand -hex 32`). Trocar a senha = trocar `BANCO_APP_SENHA` e subir de novo.
+  - **Compatível:** sem `BANCO_APP_SENHA` (ou sem `DATABASE_URL_MIGRACAO`), tudo continua pela
+    `DATABASE_URL` como antes. A API confere com que papel conectou: se ele for superusuário
+    ou tiver `BYPASSRLS`, avisa no log da subida e na **Saúde do sistema** (alerta
+    `banco_sem_papel_proprio`, aviso, sem e-mail). Voltar ao modo compatível é só tirar
+    `BANCO_APP_SENHA` e subir de novo: o dono é superusuário e a RLS não o recorta.
+  - **Senha de desenvolvimento (com a U4):** em produção (`NODE_ENV=production`), o dono com a
+    senha `crmbrl` recusa a subida como a `DATABASE_URL` com ela: como o entrypoint não repassa a
+    `DATABASE_URL_MIGRACAO` à API, quem confere é o `preparar-banco` (e a API, quando a recebe,
+    fora do Docker). `PERMITIR_SEGREDOS_DE_DESENVOLVIMENTO=true` troca a recusa por aviso alto.
+  - **Backup e restauração:** o `pg_dump` roda com o dono (superusuário: a RLS não o recorta) e
+    sem papéis nem permissões (`--no-owner --no-privileges`); a restauração também. Na subida
+    seguinte, o `preparar-banco` recria ou acerta o papel, as permissões e o dono do esquema do
+    pg-boss no banco restaurado.
+- **R35.2** **RLS** (`ENABLE` + `FORCE ROW LEVEL SECURITY`) em `negocios`, `contatos`,
+  `empresas`, `atividades`, `conversas`, `mensagens`, `ligacoes` e `arquivos`. As políticas leem
+  o contexto que a API põe em **cada consulta** (`crm.ator`: o id do usuário, `sistema` ou
+  vazio; `crm.escrita`: a tabela de um INSERT/UPDATE/DELETE, só durante ele; `crm.escritos`: os
+  ids que a transação corrente gravou):
+  - **Sem contexto, o banco nega:** nenhuma linha volta e nada é gravado. O contexto vem do
+    contexto assíncrono da requisição ou do job: usuário autenticado → ele; jobs da fila,
+    eventos, automações, passagens, webhooks de entrada, rotas públicas (`@Publico`: chat do
+    site, Meta, Facebook, login), tempo real (autorização de sala e reavaliação) e o gateway do
+    WhatsApp → sistema; requisição sem login → nenhum.
+  - **Ler** = visível para a pessoa; **alterar e excluir** = só linha visível (a linha antiga);
+    **incluir** e a linha nova de uma alteração = o que a pessoa poderia gravar. Admin, C-level
+    e sistema veem tudo (menos o chat interno dos outros).
+  - | Tabela | Visível (ler, alterar, excluir) | Gravável (incluir, linha nova) |
+    | --- | --- | --- |
+    | negócios | funis que a pessoa vê (R5.9/R5.11, mesmo cálculo de `funisAcessiveis`): todos os negócios onde vê todos (`VER`, `GESTOR`, `CONFIGURAR`); só `MEMBRO`, os seus e os sem responsável | qualquer negócio de funil que ela vê |
+    | contatos, empresas | todos (matriz §12) | todos |
+    | atividades | R6.4: responsável, quem criou, o líder direto do responsável | qualquer (passar a atividade a outra pessoa é da regra) |
+    | conversas | R12.5: as que estão com ela (se usa o Atendimento); o líder, as das filas do setor; o membro, as sem responsável das filas do setor | qualquer (transferir é da regra, R12.7) |
+    | mensagens | as das conversas que ela vê | qualquer |
+    | ligações | R29.8: atendeu, foi chamado, vê a conversa ou tem o contato no alcance (o seu ou da equipe) | qualquer |
+    | arquivos | R11.4 por contexto: quem enviou; foto de perfil, mídia de campanha e relatório, todos; mídia de mensagem, quem vê a conversa (ou o anexo de resposta rápida, quem usa o Atendimento); gravação, quem vê a ligação (o áudio de aviso do canal, quem usa o Atendimento, R30.14); anexo do chat interno, só os membros do canal (nem o Admin); planilha de importação, Admin, C-level e quem importou; `OUTRO`, só o Admin | qualquer |
+  - **Folga de escrita:** o PostgreSQL confere a linha nova de um UPDATE também pela política
+    de leitura. Durante o INSERT/UPDATE/DELETE numa tabela protegida, a leitura **daquela tabela**
+    aceita o que é gravável (as subconsultas em outras tabelas continuam estritas), e a linha que
+    a transação acabou de gravar pode ser relida e alterada de novo até o fim dela (o Prisma relê o que grava e a API
+    devolve a quem gravou) — assim o membro passa o próprio negócio a um colega, transfere a
+    conversa ou passa a atividade adiante (e depois deixa de vê-los), sem que a RLS barre o fluxo;
+    a linha antiga continua tendo de ser visível.
+  - O que a regra mostra pela metade, ou que o sistema faz por conta própria depois de a API
+    autorizar, roda explicitamente como sistema (`executarComoSistemaNoBanco`, sem trocar o
+    ator da auditoria): a jornada do negócio (R5.7: existe um negócio de outro setor), a
+    primeira interação nos negócios do contato (R6.7), a carga de cada atendente, a última foto
+    da conversa transferida para fora do alcance, o motor do Atendimento (distribuir, avisar,
+    contar para os outros), quem vê um negócio ou uma conversa quando a pergunta é sobre outra
+    pessoa (tempo real, notificações).
+  - O BI e os indicadores (R20.2, R33.4, inclusive "Mensagens enviadas") continuam com os recortes
+    deles, mais estreitos que a RLS (acessos extras não ampliam o BI); a RLS só soma a garantia por
+    baixo.
+  - **Fora da RLS** (só a API protege, como antes): usuários, sessões, tentativas de login, 2FA
+    (`desafios_dois_fatores`, `codigos_recuperacao`), configurações, funis, filas, canais, chat
+    interno (a não ser os anexos, em `arquivos`), financeiro, automações e as demais tabelas. O
+    login, o 2FA e o "esqueci a senha" rodam antes de haver usuário (rota pública ou job: sistema)
+    e não tocam nas tabelas protegidas.
+  - **Desempenho:** as funções (`rls.*`) são `STABLE`, com `search_path` fixo, em PL/pgSQL (o
+    plano fica guardado na conexão), e as políticas as chamam dentro de `(SELECT …)` — calculadas
+    uma vez por consulta (os funis que a pessoa vê, as filas do setor, a equipe), não por linha.
+    Índices por `arquivo_id` nas tabelas que os arquivos consultam. O papel da aplicação roda com
+    `jit = off`: as políticas encarecem a estimativa das agregações do BI e o JIT compilaria
+    (~100 ms) consultas que rodam em dezenas de milissegundos. Medido (12/11, 50 mil negócios,
+    200 mil mensagens): as listas e o quadro ganham de 0,5 a 2 ms; o BI de mensagens, ~2×.
+
+### Cenários de aceitação (Onda U, U1: segurança do banco)
+
+Em `test/seguranca-banco.e2e-spec.ts`; o resto da suíte de integração roda com a API conectada
+como `crmbrl_app` e a RLS ligada (o `global-setup` cria o papel no banco de teste).
+
+1. A API conecta como `crmbrl_app`, sem superusuário nem `BYPASSRLS`, e a Saúde não alerta.
+2. A auditoria não aceita UPDATE nem DELETE pelo papel da aplicação (permissão negada), nem como sistema.
+3. O papel da aplicação não muda a estrutura do banco (DDL negado).
+4. Sem contexto, nenhuma tabela protegida devolve linhas nem aceita inclusão.
+5. Uma consulta sem filtro no contexto de um membro devolve só o que ele vê, em cada tabela protegida.
+6. Pelo id também não: o membro não lê, não altera e não exclui a linha que não vê.
+7. O membro não cria negócio num funil que não vê.
+8. Fluxos legítimos: o membro passa o próprio negócio a um colega, e o responsável passa a atividade
+   a outra pessoa (e os dois deixam de vê-los).
+9. Contextos diferentes no mesmo instante não se misturam; a transação interativa leva o contexto, e
+   um ROLLBACK não deixa contexto velho na conexão.
+10. A RLS dos negócios bate com `funisAcessiveis` (acessos extras, funil restrito, `VER`).

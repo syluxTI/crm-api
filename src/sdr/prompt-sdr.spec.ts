@@ -97,6 +97,11 @@ describe('Prompt do SDR (R31)', () => {
     );
   });
 
+  it('R31.2 — conversa humanizada: as instruções proíbem menus e opções numeradas, mesmo que a base peça', () => {
+    expect(INSTRUCOES_DO_SDR).toContain('NUNCA use menus, opções numeradas');
+    expect(INSTRUCOES_DO_SDR).toContain('mesmo que a base de conhecimento');
+  });
+
   it('R31.2 — a base e a configuração vão no sistema (com cache) e a última mensagem é só a do lead', () => {
     const pedido = montarPedidoDoSdr(dados(), [
       { role: 'user', content: mensagemDoLead('Quero Enfermagem') },
@@ -199,6 +204,27 @@ describe('Prompt do SDR (R31)', () => {
         '<mensagem_do_lead>\nOi\n</mensagem_do_lead>\n<mensagem_do_lead>\nQuero Enfermagem\n</mensagem_do_lead>',
       );
       expect(m[1].content).toBe('Qual modalidade?');
+    });
+
+    it('R31.27 — conversa que a IA começou: a abertura fica, depois de um início sintético', () => {
+      const m = mensagensDaConversa(
+        [
+          { papel: 'equipe', texto: 'Oi! Sou a Bia, assistente virtual.' },
+          { papel: 'lead', texto: 'Oi, quero saber mais' },
+        ],
+        undefined,
+        undefined,
+        '[início]',
+      );
+      expect(m).toEqual([
+        { role: 'user', content: '[início]' },
+        { role: 'assistant', content: 'Oi! Sou a Bia, assistente virtual.' },
+        {
+          role: 'user',
+          content:
+            '<mensagem_do_lead>\nOi, quero saber mais\n</mensagem_do_lead>',
+        },
+      ]);
     });
 
     it('R31.2 — sem mensagem do lead usa a instrução dada', () => {

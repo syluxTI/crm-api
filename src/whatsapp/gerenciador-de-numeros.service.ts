@@ -21,6 +21,7 @@ import {
   ESPERA_MAXIMA_ENTRE_TENTATIVAS_DE_ENVIO_SEGUNDOS,
   type EstadoDoNumero,
   type EventoDoGateway,
+  type EventoLigacao,
   FILA_EVENTOS_WHATSAPP,
   filaDeEnvio,
   type PedidoDeEnvio,
@@ -69,6 +70,7 @@ import {
   FABRICA_DE_TRANSPORTE,
   type FabricaDeTransporte,
   LimiteDoWhatsapp,
+  type LigacaoDoTransporte,
   type MensagemDoTransporte,
   type MotivoDaQueda,
   type SessaoWhatsapp,
@@ -78,6 +80,7 @@ import {
 const ATOR_DO_GATEWAY = {
   tipoAtor: 'SISTEMA',
   descricao: 'Gateway de WhatsApp',
+  bancoComoSistema: true,
 } as const;
 
 /** Validade do primeiro QR e dos seguintes (como o WhatsApp Web). */
@@ -345,6 +348,15 @@ export class GerenciadorDeNumeros
     await this.processarRecebida(numeroId, mensagem);
   }
 
+  /** Para o `POST /simulador/ligar`: uma ligação "recebida" pelo número conectado. */
+  async ligarSimulada(
+    numeroId: string,
+    ligacao: LigacaoDoTransporte,
+  ): Promise<{ rejeitada: boolean }> {
+    this.conectada(numeroId);
+    return this.processarLigacao(numeroId, ligacao);
+  }
+
   /** Resumo para o `GET /saude`. */
   async saude(): Promise<SaudeDoGateway> {
     const numeros: SaudeDoGateway['numeros'] = {};
@@ -425,6 +437,10 @@ export class GerenciadorDeNumeros
           this.emOrdem(numeroId, 'mensagem recebida', () =>
             this.processarRecebida(numeroId, mensagem),
           ),
+        aoLigacao: (ligacao) =>
+          this.emOrdem(numeroId, 'ligação recebida', async () => {
+            await this.processarLigacao(numeroId, ligacao);
+          }),
         aoStatus: (idExterno, status, em, erro) =>
           this.emOrdem(numeroId, 'status', () =>
             this.publicar({
@@ -678,6 +694,82 @@ export class GerenciadorDeNumeros
   }
 
   /**
+   * Ligação recebida (R13.30): com a recusa ligada no número (e sem as ligações pelo CRM, R13.31), recusa a chamada
+   * (falha ao recusar não derruba nada: segue com `rejeitada: false`) e publica
+   * o evento para a API registrar na conversa.
+   */
+  private async processarLigacao(
+    numeroId: string,
+    ligacao: LigacaoDoTransporte,
+  ): Promise<{ rejeitada: boolean }> {
+    const numero = await this.numero(numeroId);
+    const ativa = this.ativas.get(numeroId);
+    let rejeitada = false;
+    const configuracao = lerConfiguracao(numero.configuracao);
+    // G14 (R13.31): com "ligações pelo CRM" e o aparelho de ligações conectado, a ligação de voz toca no CRM.
+    const tocaNoCrm =
+      !ligacao.video &&
+      configuracao.ligacoesAtivas &&
+      numero.ligacoesEstado === 'CONECTADO';
+    if (
+      !ligacao.offline &&
+      configuracao.recusarLigacoes &&
+      !tocaNoCrm &&
+      ativa
+    ) {
+      try {
+        await ativa.sessao.rejeitarLigacao(ligacao.idChamada, ligacao.de);
+        rejeitada = true;
+      } catch (erro) {
+        this.logger.warn(
+          `Ligação ${ligacao.idChamada} não foi recusada no WhatsApp: ${mensagemDe(erro)}`,
+        );
+      }
+    }
+    const evento: EventoLigacao = {
+      tipo: 'ligacao',
+      numeroId,
+      canalId: numero.canalId,
+      idChamada: ligacao.idChamada,
+      remetenteJid: ligacao.remetenteJid,
+      telefone: ligacao.telefone,
+      nome: ligacao.nome ?? null,
+      video: ligacao.video,
+      offline: ligacao.offline === true,
+      rejeitada,
+      ocorridaEm: ligacao.ocorridaEm.toISOString(),
+    };
+    await this.publicarLigacao(numeroId, ativa?.sessao, evento);
+    await this.prisma.whatsappNumero
+      .update({ where: { id: numeroId }, data: { ultimoEventoEm: new Date() } })
+      .catch(() => undefined);
+    return { rejeitada };
+  }
+
+  /**
+   * Publica o evento da ligação, com até 3 tentativas; se nenhuma der certo, a
+   * sessão esquece o id para o WhatsApp poder reenviar a chamada.
+   */
+  private async publicarLigacao(
+    numeroId: string,
+    sessao: SessaoWhatsapp | undefined,
+    evento: EventoLigacao,
+  ): Promise<void> {
+    let ultimoErro: unknown;
+    for (let tentativa = 0; tentativa < 3; tentativa++) {
+      try {
+        await this.publicar(evento);
+        return;
+      } catch (erro) {
+        ultimoErro = erro;
+        await this.relogio.esperar(200 * (tentativa + 1));
+      }
+    }
+    sessao?.esquecerLigacao(evento.idChamada);
+    throw ultimoErro;
+  }
+
+  /**
    * Guarda a mídia recebida e devolve o id do arquivo. Tipo recusado ou grande
    * demais (R11) não é baixado; falha no download não perde a mensagem: ela
    * chega sem o anexo, com o motivo em `metadados`.
@@ -856,6 +948,22 @@ export class GerenciadorDeNumeros
       return;
     }
 
+    // Prazo da mensagem (a abertura da prospecção, R31.27): passado, não sai mais —
+    // falha em vez de seguir adiada (limite do dia, pausa, reconexão).
+    const prazo = pedido.naoEnviarDepoisDe
+      ? Date.parse(pedido.naoEnviarDepoisDe)
+      : null;
+    if (
+      prazo !== null &&
+      !Number.isNaN(prazo) &&
+      this.relogio.agora() > prazo
+    ) {
+      await falhar(
+        'Passou do horário de envio: a mensagem não foi enviada (o número ficou no limite do dia, pausado ou desconectado).',
+      );
+      return;
+    }
+
     const agoraEspera = this.relogio.agora();
     const esperaDesde = pedido.esperaDesde
       ? Date.parse(pedido.esperaDesde)
@@ -930,6 +1038,17 @@ export class GerenciadorDeNumeros
       const enviadosHoje = await this.enviadosNoDia(numero.id, agora);
       const limite = limiteDoDia(numero, agora);
       if (enviadosHoje >= limite) {
+        if (
+          prazo !== null &&
+          !Number.isNaN(prazo) &&
+          inicioDoProximoDia(agora).getTime() > prazo
+        ) {
+          // Amanhã já passou do prazo: não fica para a madrugada.
+          await falhar(
+            `O número chegou ao limite de ${limite} envios hoje e o horário de envio acabou: a mensagem não foi enviada.`,
+          );
+          return;
+        }
         await this.adiarParaAmanha(pedido, agora, limite);
         return;
       }
@@ -1541,13 +1660,17 @@ export function tipoPelaMidia(mime: string): TipoMensagem {
   return 'DOCUMENTO';
 }
 
-/** Quem pediu o comando na API (auditoria em nome dele), ou o próprio gateway. */
+/**
+ * Quem pediu o comando na API (auditoria em nome dele), ou o próprio gateway.
+ * O banco fica sempre no contexto de sistema (R35.2): a API já autorizou o comando.
+ */
 function atorDe(ator: AtorDoComando | null | undefined): Ator {
   return ator
     ? {
         tipoAtor: 'USUARIO',
         descricao: ator.nome,
         usuario: { id: ator.id, nome: ator.nome, papel: ator.papel },
+        bancoComoSistema: true,
       }
     : ATOR_DO_GATEWAY;
 }

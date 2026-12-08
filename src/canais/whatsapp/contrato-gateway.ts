@@ -133,6 +133,8 @@ export const ROTAS_DO_GATEWAY = {
   digitando: (numeroId: string) => `/numeros/${numeroId}/digitando`,
   /** `POST EntradaDoSimulador` → 202 `{ idExterno }`. Só com `WHATSAPP_SIMULADO=true`. */
   simuladorReceber: '/simulador/receber',
+  /** `POST EntradaDoSimuladorDeLigacao` → 202 `{ idChamada, rejeitada }`. Só com `WHATSAPP_SIMULADO=true`. */
+  simuladorLigar: '/simulador/ligar',
 } as const;
 
 /** Resposta de `GET /saude` do gateway. */
@@ -186,6 +188,20 @@ export interface EntradaDoSimulador {
   respondeA?: string;
 }
 
+/** Corpo de `POST /simulador/ligar` (modo simulado): o número "recebe" uma ligação. */
+export interface EntradaDoSimuladorDeLigacao {
+  numeroId: string;
+  /** Telefone de quem "liga" (qualquer formato; vira E.164). */
+  de: string;
+  nome?: string;
+  /** Ligação de vídeo (padrão: voz). */
+  video?: boolean;
+  /** Simula a chamada reproduzida depois de uma queda (não recusa, sem mensagem). */
+  offline?: boolean;
+  /** Id da chamada (padrão: gerado); repetir o id simula a repetição do `offer`. */
+  idChamada?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Envio (API → gateway, pela fila do número)
 // ---------------------------------------------------------------------------
@@ -220,6 +236,12 @@ export interface PedidoDeEnvio {
   contatoId: string;
   /** Mostrar "digitando…" antes de enviar (padrão: sim). */
   digitando?: boolean;
+  /**
+   * Prazo (ISO 8601) da mensagem: passado ele, o gateway marca `FALHOU` em vez de
+   * adiar ou segurar o envio (número no limite do dia, pausado, desconectado). A
+   * abertura da prospecção pela IA (R31.27) leva o fim da janela de envio de hoje.
+   */
+  naoEnviarDepoisDe?: string | null;
   /**
    * Preenchido pelo gateway: desde quando o envio espera o número sair da
    * pausa (ISO 8601). Passado o prazo, falha.
@@ -299,8 +321,29 @@ export interface EventoDigitando {
   ativo: boolean;
 }
 
+/** Ligação (voz ou vídeo) recebida por um número não oficial (R13.30). */
+export interface EventoLigacao {
+  tipo: 'ligacao';
+  numeroId: string;
+  canalId: string;
+  /** Id da chamada no WhatsApp (idempotência por canal). */
+  idChamada: string;
+  /** JID de quem ligou (`…@s.whatsapp.net` ou `…@lid`), como na mensagem recebida. */
+  remetenteJid: string;
+  telefone: string | null;
+  nome?: string | null;
+  video: boolean;
+  /** Chamada reproduzida depois de uma queda (o número estava desconectado): não foi recusada e não leva mensagem. */
+  offline?: boolean;
+  /** O gateway recusou a chamada (`false` se a recusa não está ligada ou falhou). */
+  rejeitada: boolean;
+  /** ISO 8601. */
+  ocorridaEm: string;
+}
+
 export type EventoDoGateway =
   | EventoMensagemRecebida
   | EventoStatusDeMensagem
   | EventoConexao
-  | EventoDigitando;
+  | EventoDigitando
+  | EventoLigacao;

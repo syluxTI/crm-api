@@ -16,24 +16,43 @@ import {
   RegraVioladaException,
 } from '../comum/erros/excecoes';
 import { AMBIENTE, type Ambiente } from '../config/ambiente';
-import type {
-  AlvoCriterioSdr,
-  ModoSdr,
+import {
+  type AlvoCriterioSdr,
+  type ModoSdr,
   Prisma,
-  SdrArtigo,
-  SdrConfiguracao,
-  SdrCriterio,
-  TipoCriterioSdr,
+  type SdrArtigo,
+  type SdrConfiguracao,
+  type SdrCriterio,
+  type TipoCriterioSdr,
 } from '../generated/prisma/client';
 import { PrismaService, type Tx } from '../prisma/prisma.service';
 import { travarChave } from '../prisma/travas';
+import {
+  estruturaDoTemplate,
+  valoresQueFaltam,
+} from '../canais/whatsapp-oficial/formato-meta';
+import type { ProblemaDeCampo } from '../comum/validacao/validacao';
 import type {
   AtualizarArtigoSdrDto,
+  AtualizarCanalSdrDto,
   AtualizarConfiguracaoSdrDto,
   AtualizarCriterioSdrDto,
   CriarArtigoSdrDto,
   CriarCriterioSdrDto,
 } from './dto/sdr.dto';
+import {
+  type ConfiguracaoDeFollowUp,
+  lerFollowUp,
+  lerTemplateDeFollowUp,
+  type TemplateDeFollowUp,
+  validarFollowUp,
+  validarFormatoDoTemplate,
+} from './follow-up';
+import {
+  type ConfiguracaoDeProspeccao,
+  lerConfiguracaoDeProspeccao,
+  validarConfiguracaoDeProspeccao,
+} from './prospeccao';
 import {
   ARTIGOS_DO_MODELO_DE_CAPTACAO,
   CRITERIOS_DO_MODELO_DE_CAPTACAO,
@@ -67,6 +86,10 @@ export interface ConfiguracaoGeralSdr {
   faixaQuente: number;
   faixaMorno: number;
   regrasPassagem: RegrasDePassagem;
+  /** Follow-up (R31.26). */
+  followUp: ConfiguracaoDeFollowUp;
+  /** Prospecção pela IA (R31.27): limite diário por canal e dias entre prospecções do mesmo contato. */
+  prospeccao: ConfiguracaoDeProspeccao;
   baseVersao: number;
   atualizadoEm: string;
 }
@@ -77,6 +100,8 @@ export interface CanalDoSdr {
   tipo: string;
   ativo: boolean;
   modo: ModoSdr;
+  /** Template do WhatsApp oficial para o follow-up fora da janela de 24 h (R31.26); nulo nos outros canais. */
+  templateFollowUp: TemplateDeFollowUp | null;
 }
 
 export interface ArtigoDoSdr {
@@ -121,6 +146,9 @@ export interface ConfiguracaoParaOMotor {
   regras: RegrasDePassagem;
   criterios: CriterioDoMotor[];
   artigos: Pick<SdrArtigo, 'id' | 'titulo' | 'conteudo'>[];
+  followUp: ConfiguracaoDeFollowUp;
+  /** Prospecção pela IA (R31.27). */
+  prospeccao: ConfiguracaoDeProspeccao;
 }
 
 function iso(data: Date): string {
@@ -156,7 +184,7 @@ export function lerRegras(json: Prisma.JsonValue): RegrasDePassagem {
   };
 }
 
-function geralDe(c: SdrConfiguracao): ConfiguracaoGeralSdr {
+export function geralDe(c: SdrConfiguracao): ConfiguracaoGeralSdr {
   return {
     nomeAssistente: c.nomeAssistente,
     tom: c.tom,
@@ -173,6 +201,8 @@ function geralDe(c: SdrConfiguracao): ConfiguracaoGeralSdr {
     faixaQuente: c.faixaQuente,
     faixaMorno: c.faixaMorno,
     regrasPassagem: lerRegras(c.regrasPassagem),
+    followUp: lerFollowUp(c.followUp),
+    prospeccao: lerConfiguracaoDeProspeccao(c.prospeccao),
     baseVersao: c.baseVersao,
     atualizadoEm: iso(c.atualizadoEm),
   };
@@ -229,6 +259,24 @@ function campoInvalido(
   return new DadosInvalidosException(mensagem, {
     campos: [{ campo, mensagens: [mensagem] }],
   });
+}
+
+/** 422 do follow-up (R31.26), com os campos para a tela marcar. */
+function followUpInvalido(
+  campos: ProblemaDeCampo[],
+  mensagem?: string,
+): RegraVioladaException {
+  const primeiro = campos[0];
+  const texto =
+    mensagem ??
+    (primeiro
+      ? `${primeiro.mensagens[0]?.replace(/\.$/, '') ?? 'valor inválido'}${campos.length > 1 ? ` (e mais ${campos.length - 1} campo(s))` : ''}.`
+      : 'Configuração de follow-up inválida.');
+  return new RegraVioladaException(
+    REGRA_SDR,
+    texto.charAt(0).toUpperCase() + texto.slice(1),
+    { campos },
+  );
 }
 
 /** Confere o par alvo/campo do critério e devolve o campo normalizado. */
@@ -354,15 +402,46 @@ export class ConfiguracaoSdrService {
     dto: AtualizarConfiguracaoSdrDto,
   ): Promise<ConfiguracaoGeralSdr> {
     await this.garantir();
-    const atualizada = await this.prisma.$transaction(async (tx) => {
+    const atualizada = await this.prisma.$transaction((tx) =>
+      this.atualizarNaTx(tx, usuario, dto),
+    );
+    return geralDe(atualizada);
+  }
+
+  /** O corpo de `atualizar` dentro de uma transação do chamador (o pacote do SDR, R31.28). */
+  async atualizarNaTx(
+    tx: Tx,
+    usuario: UsuarioAutenticado,
+    dto: AtualizarConfiguracaoSdrDto,
+  ): Promise<SdrConfiguracao> {
+    {
       await travarChave(tx, 'sdr-configuracao');
       const antes = await tx.sdrConfiguracao.findUniqueOrThrow({
         where: { chave: CHAVE_DA_CONFIGURACAO },
       });
-      const { regrasPassagem, ...simples } = dto;
+      const { regrasPassagem, followUp, prospeccao, ...simples } = dto;
       const regras = regrasPassagem
         ? { ...lerRegras(antes.regrasPassagem), ...definidos(regrasPassagem) }
         : undefined;
+      let novoFollowUp: ConfiguracaoDeFollowUp | undefined;
+      if (followUp !== undefined) {
+        const lido = validarFollowUp(followUp, lerFollowUp(antes.followUp));
+        if (lido.erros) {
+          throw followUpInvalido(lido.erros);
+        }
+        novoFollowUp = lido.followUp;
+      }
+      let novaProspeccao: ConfiguracaoDeProspeccao | undefined;
+      if (prospeccao !== undefined) {
+        const lido = validarConfiguracaoDeProspeccao(
+          prospeccao,
+          lerConfiguracaoDeProspeccao(antes.prospeccao),
+        );
+        if (lido.erros) {
+          throw followUpInvalido(lido.erros);
+        }
+        novaProspeccao = lido.prospeccao;
+      }
       const quente = dto.faixaQuente ?? antes.faixaQuente;
       const morno = dto.faixaMorno ?? antes.faixaMorno;
       if (morno >= quente) {
@@ -376,6 +455,14 @@ export class ConfiguracaoSdrService {
         ...(regras
           ? { regrasPassagem: regras as unknown as Prisma.InputJsonObject }
           : {}),
+        ...(novoFollowUp
+          ? { followUp: novoFollowUp as unknown as Prisma.InputJsonObject }
+          : {}),
+        ...(novaProspeccao
+          ? {
+              prospeccao: novaProspeccao as unknown as Prisma.InputJsonObject,
+            }
+          : {}),
         atualizadoPorId: usuario.id,
       };
       const depois = await tx.sdrConfiguracao.update({
@@ -383,8 +470,18 @@ export class ConfiguracaoSdrService {
         data: dados,
       });
       const alteracoes = calcularAlteracoes(
-        { ...antes, regrasPassagem: lerRegras(antes.regrasPassagem) },
-        { ...depois, regrasPassagem: lerRegras(depois.regrasPassagem) },
+        {
+          ...antes,
+          regrasPassagem: lerRegras(antes.regrasPassagem),
+          followUp: lerFollowUp(antes.followUp),
+          prospeccao: lerConfiguracaoDeProspeccao(antes.prospeccao),
+        },
+        {
+          ...depois,
+          regrasPassagem: lerRegras(depois.regrasPassagem),
+          followUp: lerFollowUp(depois.followUp),
+          prospeccao: lerConfiguracaoDeProspeccao(depois.prospeccao),
+        },
         [
           'nomeAssistente',
           'tom',
@@ -401,8 +498,15 @@ export class ConfiguracaoSdrService {
           'faixaQuente',
           'faixaMorno',
           'regrasPassagem',
+          'followUp',
+          'prospeccao',
         ],
       );
+      if (alteracoes.followUp) {
+        // R31.26: as esperas e o horário novos valem para o que já está marcado — a
+        // varredura reavalia cada agendamento pela configuração atual (e reagenda o que não venceu).
+        await tx.$executeRaw`UPDATE sdr_conversas SET follow_up_proximo_em = now() WHERE situacao = 'ATIVA'::situacao_sdr AND follow_up_proximo_em IS NOT NULL`;
+      }
       if (Object.keys(alteracoes).length > 0) {
         await this.auditoria.registrar(tx, {
           acao: 'sdr.configuracao-atualizada',
@@ -413,8 +517,7 @@ export class ConfiguracaoSdrService {
         });
       }
       return depois;
-    });
-    return geralDe(atualizada);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -427,7 +530,9 @@ export class ConfiguracaoSdrService {
         excluidoEm: null,
         tipo: { in: [...TIPOS_DE_CANAL_COM_SDR] },
       },
-      include: { sdr: { select: { modo: true } } },
+      include: {
+        sdr: { select: { modo: true, templateFollowUp: true } },
+      },
       orderBy: [{ tipo: 'asc' }, { nome: 'asc' }],
     });
     return canais.map((c) => ({
@@ -436,14 +541,32 @@ export class ConfiguracaoSdrService {
       tipo: c.tipo,
       ativo: c.ativo,
       modo: c.sdr?.modo ?? 'DESLIGADO',
+      templateFollowUp:
+        c.tipo === 'WHATSAPP_OFICIAL'
+          ? lerTemplateDeFollowUp(c.sdr?.templateFollowUp)
+          : null,
     }));
   }
 
-  async definirModo(
+  /**
+   * `PUT /sdr/canais/:canalId`: o modo do SDR e/ou o template do follow-up
+   * fora da janela de 24 h (só WhatsApp oficial, R31.26). Cada mudança é auditada.
+   */
+  async atualizarCanal(
     usuario: UsuarioAutenticado,
     canalId: string,
-    modo: ModoSdr,
+    dto: AtualizarCanalSdrDto,
   ): Promise<CanalDoSdr> {
+    if (dto.modo === undefined && dto.templateFollowUp === undefined) {
+      throw new DadosInvalidosException(
+        'Informe o modo do SDR ou o template do follow-up.',
+        {
+          campos: [
+            { campo: 'modo', mensagens: ['informe o modo ou o template'] },
+          ],
+        },
+      );
+    }
     await this.garantir();
     await this.prisma.$transaction(async (tx) => {
       const canal = await tx.canal.findFirst({
@@ -461,10 +584,31 @@ export class ConfiguracaoSdrService {
         );
       }
       const antes = canal.sdr?.modo ?? 'DESLIGADO';
+      const modo = dto.modo ?? antes;
+      const templateAntes = lerTemplateDeFollowUp(canal.sdr?.templateFollowUp);
+      const template =
+        dto.templateFollowUp === undefined
+          ? templateAntes
+          : dto.templateFollowUp === null
+            ? null
+            : await this.validarTemplateFollowUp(
+                tx,
+                canal,
+                dto.templateFollowUp,
+              );
+      const json =
+        template === null
+          ? Prisma.DbNull
+          : (template as unknown as Prisma.InputJsonObject);
       await tx.sdrCanal.upsert({
         where: { canalId },
-        create: { canalId, modo, atualizadoPorId: usuario.id },
-        update: { modo, atualizadoPorId: usuario.id },
+        create: {
+          canalId,
+          modo,
+          templateFollowUp: json,
+          atualizadoPorId: usuario.id,
+        },
+        update: { modo, templateFollowUp: json, atualizadoPorId: usuario.id },
       });
       if (antes !== modo) {
         await this.auditoria.registrar(tx, {
@@ -475,9 +619,116 @@ export class ConfiguracaoSdrService {
           dados: { regra: REGRA_SDR, de: antes, para: modo },
         });
       }
+      if (JSON.stringify(templateAntes) !== JSON.stringify(template)) {
+        await this.auditoria.registrar(tx, {
+          acao: 'sdr.canal-configurado',
+          entidade: 'canal',
+          entidadeId: canalId,
+          resumo: template
+            ? `Template do follow-up do canal "${canal.nome}": ${template.nome} (${template.idioma})`
+            : `Template do follow-up do canal "${canal.nome}" removido`,
+          dados: {
+            regra: REGRA_SDR,
+            templateFollowUp: { antes: templateAntes, depois: template },
+          },
+        });
+      }
     });
     const [canal] = (await this.canais()).filter((c) => c.canalId === canalId);
     return canal;
+  }
+
+  /**
+   * O template do follow-up (R31.26): só no WhatsApp oficial, aprovado no canal,
+   * sem mídia nem variáveis no cabeçalho e nos botões (o follow-up não anexa
+   * arquivo), com um valor para cada variável do corpo. 422 se não serve.
+   */
+  private async validarTemplateFollowUp(
+    tx: Tx,
+    canal: { id: string; tipo: string },
+    valor: unknown,
+  ): Promise<TemplateDeFollowUp> {
+    if (canal.tipo !== 'WHATSAPP_OFICIAL') {
+      throw followUpInvalido(
+        [
+          {
+            campo: 'templateFollowUp',
+            mensagens: ['só vale em canal do WhatsApp oficial'],
+          },
+        ],
+        'O template do follow-up só vale no WhatsApp oficial. No Instagram e no Messenger, depois de 24 h sem mensagem do lead não é possível enviar.',
+      );
+    }
+    const formato = validarFormatoDoTemplate(valor);
+    if (formato.erros) {
+      throw followUpInvalido(formato.erros);
+    }
+    const pedido = formato.template;
+    const template = await tx.whatsappOficialTemplate.findFirst({
+      where: { canalId: canal.id, nome: pedido.nome, idioma: pedido.idioma },
+    });
+    if (!template) {
+      throw followUpInvalido(
+        [
+          {
+            campo: 'templateFollowUp.nome',
+            mensagens: ['template inexistente'],
+          },
+        ],
+        `O template "${pedido.nome}" (${pedido.idioma}) não existe neste canal: sincronize os templates e escolha um aprovado.`,
+      );
+    }
+    if (template.status !== 'APPROVED') {
+      throw followUpInvalido(
+        [
+          {
+            campo: 'templateFollowUp.nome',
+            mensagens: ['template não aprovado'],
+          },
+        ],
+        `O template "${template.nome}" não está aprovado pela Meta (situação: ${template.status}).`,
+      );
+    }
+    const estrutura = estruturaDoTemplate(template.componentes);
+    const cabecalho = estrutura.cabecalho;
+    if (
+      (cabecalho &&
+        (cabecalho.formato !== 'TEXT' || cabecalho.variaveis.length > 0)) ||
+      estrutura.botoes.some((b) => b.variaveis.length > 0)
+    ) {
+      throw followUpInvalido(
+        [
+          {
+            campo: 'templateFollowUp.nome',
+            mensagens: ['template com mídia ou variáveis fora do corpo'],
+          },
+        ],
+        'O follow-up só usa templates sem mídia e sem variáveis no cabeçalho e nos botões: escolha outro template.',
+      );
+    }
+    const corpo = pedido.variaveis?.corpo ?? [];
+    const pedidas = estrutura.corpo.variaveis.length;
+    if (
+      corpo.length !== pedidas ||
+      valoresQueFaltam(estrutura, { corpo }).length > 0
+    ) {
+      throw followUpInvalido(
+        [
+          {
+            campo: 'templateFollowUp.variaveis.corpo',
+            mensagens: [
+              pedidas === 0
+                ? 'este template não tem variáveis no corpo'
+                : `preencha ${pedidas === 1 ? 'a variável' : `as ${pedidas} variáveis`} do corpo`,
+            ],
+          },
+        ],
+        pedidas === 0
+          ? 'Este template não tem variáveis no corpo.'
+          : `O corpo do template tem ${pedidas} ${pedidas === 1 ? 'variável' : 'variáveis'}: preencha um valor para cada uma.`,
+      );
+    }
+    return pedido;
   }
 
   // -------------------------------------------------------------------------
@@ -506,7 +757,18 @@ export class ConfiguracaoSdrService {
     dto: CriarArtigoSdrDto,
   ): Promise<ArtigoDoSdr> {
     await this.garantir();
-    const criado = await this.prisma.$transaction(async (tx) => {
+    const criado = await this.prisma.$transaction((tx) =>
+      this.criarArtigoNaTx(tx, usuario, dto),
+    );
+    return artigoDe(criado);
+  }
+
+  async criarArtigoNaTx(
+    tx: Tx,
+    usuario: UsuarioAutenticado,
+    dto: CriarArtigoSdrDto,
+  ): Promise<SdrArtigo> {
+    {
       await travarChave(tx, 'sdr-artigos');
       const total = await tx.sdrArtigo.count({ where: { excluidoEm: null } });
       if (total >= LIMITES_DO_SDR.artigos) {
@@ -543,8 +805,7 @@ export class ConfiguracaoSdrService {
         dados: { regra: REGRA_SDR, baseVersao, ativo: artigo.ativo },
       });
       return artigo;
-    });
-    return artigoDe(criado);
+    }
   }
 
   async atualizarArtigo(
@@ -552,7 +813,19 @@ export class ConfiguracaoSdrService {
     id: string,
     dto: AtualizarArtigoSdrDto,
   ): Promise<ArtigoDoSdr> {
-    const atualizado = await this.prisma.$transaction(async (tx) => {
+    const atualizado = await this.prisma.$transaction((tx) =>
+      this.atualizarArtigoNaTx(tx, usuario, id, dto),
+    );
+    return artigoDe(atualizado);
+  }
+
+  async atualizarArtigoNaTx(
+    tx: Tx,
+    usuario: UsuarioAutenticado,
+    id: string,
+    dto: AtualizarArtigoSdrDto,
+  ): Promise<SdrArtigo> {
+    {
       await travarChave(tx, 'sdr-artigos');
       const antes = await tx.sdrArtigo.findFirst({
         where: { id, excluidoEm: null },
@@ -609,8 +882,7 @@ export class ConfiguracaoSdrService {
         });
       }
       return depois;
-    });
-    return artigoDe(atualizado);
+    }
   }
 
   async excluirArtigo(usuario: UsuarioAutenticado, id: string): Promise<void> {
@@ -717,6 +989,17 @@ export class ConfiguracaoSdrService {
     dto: CriarCriterioSdrDto,
   ): Promise<CriterioDoSdr> {
     await this.garantir();
+    const criado = await this.prisma.$transaction((tx) =>
+      this.criarCriterioNaTx(tx, usuario, dto),
+    );
+    return criterioDe(criado);
+  }
+
+  async criarCriterioNaTx(
+    tx: Tx,
+    usuario: UsuarioAutenticado,
+    dto: CriarCriterioSdrDto,
+  ): Promise<SdrCriterio> {
     const chave = normalizarChave(dto.chave);
     if (!/^[a-z][a-z0-9_]{1,39}$/.test(chave)) {
       throw campoInvalido(
@@ -728,7 +1011,7 @@ export class ConfiguracaoSdrService {
     const alvo = dto.alvo ?? 'NENHUM';
     const opcoes = validarOpcoes(tipo, dto.opcoes);
     const campo = validarDestinoDoCriterio(alvo, dto.campo);
-    const criado = await this.prisma.$transaction(async (tx) => {
+    {
       await travarChave(tx, 'sdr-criterios');
       const total = await tx.sdrCriterio.count({ where: { excluidoEm: null } });
       if (total >= LIMITES_DO_SDR.criterios) {
@@ -779,8 +1062,7 @@ export class ConfiguracaoSdrService {
         },
       });
       return criterio;
-    });
-    return criterioDe(criado);
+    }
   }
 
   async atualizarCriterio(
@@ -788,7 +1070,19 @@ export class ConfiguracaoSdrService {
     id: string,
     dto: AtualizarCriterioSdrDto,
   ): Promise<CriterioDoSdr> {
-    const atualizado = await this.prisma.$transaction(async (tx) => {
+    const atualizado = await this.prisma.$transaction((tx) =>
+      this.atualizarCriterioNaTx(tx, usuario, id, dto),
+    );
+    return criterioDe(atualizado);
+  }
+
+  async atualizarCriterioNaTx(
+    tx: Tx,
+    usuario: UsuarioAutenticado,
+    id: string,
+    dto: AtualizarCriterioSdrDto,
+  ): Promise<SdrCriterio> {
+    {
       await travarChave(tx, 'sdr-criterios');
       const antes = await tx.sdrCriterio.findFirst({
         where: { id, excluidoEm: null },
@@ -846,8 +1140,7 @@ export class ConfiguracaoSdrService {
         });
       }
       return depois;
-    });
-    return criterioDe(atualizado);
+    }
   }
 
   async excluirCriterio(
@@ -1077,6 +1370,8 @@ export class ConfiguracaoSdrService {
       regras: lerRegras(config.regrasPassagem),
       criterios: criterios.map(criterioParaOMotor),
       artigos,
+      followUp: lerFollowUp(config.followUp),
+      prospeccao: lerConfiguracaoDeProspeccao(config.prospeccao),
     };
   }
 }

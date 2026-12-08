@@ -51,6 +51,10 @@ export const TYPEFORM_DIALOGO_URL_PADRAO = 'https://api.typeform.com';
 export const RD_STATION_API_URL_PADRAO = 'https://api.rd.services';
 export const RD_STATION_DIALOGO_URL_PADRAO = 'https://api.rd.services';
 export const MANYCHAT_API_URL_PADRAO = 'https://api.manychat.com';
+/** G11 (R6.11): diálogo OAuth do Google (navegador), token/revogação e APIs (Calendar). */
+export const GOOGLE_OAUTH_URL_PADRAO = 'https://accounts.google.com';
+export const GOOGLE_TOKEN_URL_PADRAO = 'https://oauth2.googleapis.com';
+export const GOOGLE_API_URL_PADRAO = 'https://www.googleapis.com';
 
 /** Onde ficam os arquivos (R11): MinIO/S3 ou memória (testes). */
 export type DriverDeArquivos = 's3' | 'memoria';
@@ -80,6 +84,21 @@ export interface ConfiguracaoWhatsapp {
   readonly porta: number;
 }
 
+/** G14 (R13.31): serviço `ligacoes-wa` (ligações de voz pelo WhatsApp não oficial). */
+export interface ConfiguracaoLigacoesWa {
+  /** Endereço interno do serviço (`LIGACOES_WA_URL_INTERNA`, padrão `http://localhost:3300`). */
+  readonly urlInterna: string;
+  /** Token do cabeçalho `X-Token-Interno` nos dois sentidos (`LIGACOES_WA_TOKEN_INTERNO`). */
+  readonly tokenInterno: string;
+}
+
+/** Token público de desenvolvimento do `ligacoes-wa` (o mesmo padrão do serviço; nunca em produção). */
+export const TOKEN_LIGACOES_WA_DESENVOLVIMENTO =
+  'token-interno-de-desenvolvimento-ligacoes-wa-nao-use-em-producao';
+
+/** Porta padrão do serviço `ligacoes-wa`. */
+export const PORTA_PADRAO_LIGACOES_WA = 3300;
+
 /** Gravação, transcrição (whisper.cpp) e resumo das ligações (Onda E, R30). */
 export interface ConfiguracaoTranscricao {
   /** `TRANSCRICAO_URL` (o whisper-server, ex.: `http://transcricao:8080`); `null` = transcrição desligada. */
@@ -108,6 +127,12 @@ export interface ConfiguracaoIntegracoes {
   readonly rdStationUrl: string;
   /** `RD_STATION_DIALOGO_URL`, sem barra no fim: o diálogo de login, aberto no NAVEGADOR do Admin (R32.26). */
   readonly rdStationDialogoUrl: string;
+  /** `GOOGLE_OAUTH_URL`, sem barra no fim: o diálogo do Google, aberto no NAVEGADOR da pessoa (R6.11). */
+  readonly googleOauthUrl: string;
+  /** `GOOGLE_TOKEN_URL`, sem barra no fim: `/token` e `/revoke` do OAuth do Google (R6.11). */
+  readonly googleTokenUrl: string;
+  /** `GOOGLE_API_URL`, sem barra no fim: Calendar API v3 (`/calendar/v3/…`) e userinfo (R6.12). */
+  readonly googleApiUrl: string;
 }
 
 export interface ConfiguracaoMeta {
@@ -253,6 +278,7 @@ export interface Ambiente {
   readonly arquivos: ConfiguracaoArquivos;
   /** Gateway de WhatsApp (R13): processo próprio, comandos por HTTP interno. */
   readonly whatsapp: ConfiguracaoWhatsapp;
+  readonly ligacoesWa: ConfiguracaoLigacoesWa;
   /** Graph API da Meta (Instagram e Messenger, R14). */
   readonly meta: ConfiguracaoMeta;
   readonly integracoes: ConfiguracaoIntegracoes;
@@ -279,6 +305,8 @@ export interface Ambiente {
 /** As variáveis que a API lê. Ficam todas aqui para ser fácil saber o que é usado. */
 export interface VariaveisDeAmbiente {
   DATABASE_URL?: string;
+  /** R35.1: o dono do banco (migrations). Só conferida aqui (senha de desenvolvimento em produção). */
+  DATABASE_URL_MIGRACAO?: string;
   PORT?: string;
   NODE_ENV?: string;
   CORS_ORIGENS?: string;
@@ -316,6 +344,8 @@ export interface VariaveisDeAmbiente {
   WHATSAPP_TOKEN_INTERNO?: string;
   WHATSAPP_SIMULADO?: string;
   WHATSAPP_PORTA?: string;
+  LIGACOES_WA_URL_INTERNA?: string;
+  LIGACOES_WA_TOKEN_INTERNO?: string;
   META_GRAPH_URL?: string;
   META_GRAPH_VERSAO?: string;
   META_DIALOGO_URL?: string;
@@ -324,6 +354,9 @@ export interface VariaveisDeAmbiente {
   TYPEFORM_DIALOGO_URL?: string;
   RD_STATION_API_URL?: string;
   RD_STATION_DIALOGO_URL?: string;
+  GOOGLE_OAUTH_URL?: string;
+  GOOGLE_TOKEN_URL?: string;
+  GOOGLE_API_URL?: string;
   LIGACOES_STUN_URLS?: string;
   LIGACOES_ESPERA_PRE_ACEITE_MS?: string;
   TRESC_PLUS_OUVINTE?: string;
@@ -347,6 +380,7 @@ export interface VariaveisDeAmbiente {
 
 const NOMES_DAS_VARIAVEIS: readonly (keyof VariaveisDeAmbiente)[] = [
   'DATABASE_URL',
+  'DATABASE_URL_MIGRACAO',
   'PORT',
   'NODE_ENV',
   'CORS_ORIGENS',
@@ -384,6 +418,8 @@ const NOMES_DAS_VARIAVEIS: readonly (keyof VariaveisDeAmbiente)[] = [
   'WHATSAPP_TOKEN_INTERNO',
   'WHATSAPP_SIMULADO',
   'WHATSAPP_PORTA',
+  'LIGACOES_WA_URL_INTERNA',
+  'LIGACOES_WA_TOKEN_INTERNO',
   'META_GRAPH_URL',
   'META_GRAPH_VERSAO',
   'META_DIALOGO_URL',
@@ -392,6 +428,9 @@ const NOMES_DAS_VARIAVEIS: readonly (keyof VariaveisDeAmbiente)[] = [
   'TYPEFORM_DIALOGO_URL',
   'RD_STATION_API_URL',
   'RD_STATION_DIALOGO_URL',
+  'GOOGLE_OAUTH_URL',
+  'GOOGLE_TOKEN_URL',
+  'GOOGLE_API_URL',
   'LIGACOES_STUN_URLS',
   'LIGACOES_ESPERA_PRE_ACEITE_MS',
   'TRESC_PLUS_OUVINTE',
@@ -508,6 +547,13 @@ export function lerAmbiente(
       avisos,
       permitirSegredosDeDesenvolvimento,
     ),
+    ligacoesWa: lerLigacoesWa(
+      variaveis,
+      producao,
+      problemas,
+      avisos,
+      permitirSegredosDeDesenvolvimento,
+    ),
     meta: lerMeta(variaveis, problemas),
     integracoes: lerIntegracoes(variaveis, problemas),
     ligacoes: lerLigacoes(variaveis, problemas),
@@ -596,6 +642,21 @@ function avisosDeProducao(
       problemas,
       avisos,
       'A senha do banco (DATABASE_URL) é a de desenvolvimento ("crmbrl"): defina BANCO_SENHA com um valor forte',
+    );
+  }
+  // R35.1: fora do Docker a API também recebe a URL do dono (no Docker, o
+  // entrypoint a tira e quem confere é o preparar-banco).
+  const urlDoDono = limpar(variaveis.DATABASE_URL_MIGRACAO);
+  if (
+    urlDoDono &&
+    urlDoDono !== ambiente.databaseUrl &&
+    senhaDoBanco(urlDoDono) === 'crmbrl'
+  ) {
+    segredoDeDesenvolvimento(
+      permitir,
+      problemas,
+      avisos,
+      'A senha do dono do banco (DATABASE_URL_MIGRACAO) é a de desenvolvimento ("crmbrl"): defina BANCO_SENHA com um valor forte',
     );
   }
 }
@@ -1221,6 +1282,51 @@ function lerWhatsapp(
 }
 
 /**
+ * `LIGACOES_WA_*` (G14, R13.31): a API comanda o serviço `ligacoes-wa` em
+ * `LIGACOES_WA_URL_INTERNA` e recebe os eventos dele em `/api/v1/interno/ligacoes-wa/eventos`,
+ * com o mesmo token nos dois sentidos. Em produção, sem token o recurso fica desligado (só aviso).
+ */
+function lerLigacoesWa(
+  variaveis: VariaveisDeAmbiente,
+  producao: boolean,
+  problemas: string[],
+  avisos: string[],
+  permitirSegredosDev: boolean,
+): ConfiguracaoLigacoesWa {
+  const urlInterna = (
+    lerEnderecoHttp(
+      'LIGACOES_WA_URL_INTERNA',
+      variaveis.LIGACOES_WA_URL_INTERNA,
+      null,
+      problemas,
+    ) ?? `http://localhost:${PORTA_PADRAO_LIGACOES_WA}`
+  ).replace(/\/+$/, '');
+  let tokenInterno = variaveis.LIGACOES_WA_TOKEN_INTERNO?.trim() ?? '';
+  if (!tokenInterno) {
+    if (producao) {
+      // Sem o serviço implantado a API sobe normalmente: as ligações pelo CRM só ficam indisponíveis.
+      avisos.push(
+        `LIGACOES_WA_TOKEN_INTERNO não definido: ligações pelo WhatsApp não oficial desativadas (defina um segredo de pelo menos ${TAMANHO_MINIMO_TOKEN_INTERNO} caracteres, o mesmo na API e no serviço ligacoes-wa).`,
+      );
+      return { urlInterna, tokenInterno: '' };
+    }
+    tokenInterno = TOKEN_LIGACOES_WA_DESENVOLVIMENTO;
+  } else if (tokenInterno.length < TAMANHO_MINIMO_TOKEN_INTERNO) {
+    problemas.push(
+      `LIGACOES_WA_TOKEN_INTERNO precisa ter pelo menos ${TAMANHO_MINIMO_TOKEN_INTERNO} caracteres.`,
+    );
+  } else if (producao && tokenInterno === TOKEN_LIGACOES_WA_DESENVOLVIMENTO) {
+    segredoDeDesenvolvimento(
+      permitirSegredosDev,
+      problemas,
+      avisos,
+      'LIGACOES_WA_TOKEN_INTERNO é o token público de desenvolvimento',
+    );
+  }
+  return { urlInterna, tokenInterno };
+}
+
+/**
  * `LIGACOES_*` (R29): STUN opcional do navegador (vazio por padrão: o áudio vai
  * direto entre o navegador e a Meta, sem TURN) e a espera entre `pre_accept` e `accept`.
  */
@@ -1448,6 +1554,27 @@ function lerIntegracoes(
         RD_STATION_DIALOGO_URL_PADRAO,
         problemas,
       ) ?? RD_STATION_DIALOGO_URL_PADRAO,
+    googleOauthUrl:
+      lerEnderecoHttp(
+        'GOOGLE_OAUTH_URL',
+        variaveis.GOOGLE_OAUTH_URL,
+        GOOGLE_OAUTH_URL_PADRAO,
+        problemas,
+      ) ?? GOOGLE_OAUTH_URL_PADRAO,
+    googleTokenUrl:
+      lerEnderecoHttp(
+        'GOOGLE_TOKEN_URL',
+        variaveis.GOOGLE_TOKEN_URL,
+        GOOGLE_TOKEN_URL_PADRAO,
+        problemas,
+      ) ?? GOOGLE_TOKEN_URL_PADRAO,
+    googleApiUrl:
+      lerEnderecoHttp(
+        'GOOGLE_API_URL',
+        variaveis.GOOGLE_API_URL,
+        GOOGLE_API_URL_PADRAO,
+        problemas,
+      ) ?? GOOGLE_API_URL_PADRAO,
   };
 }
 

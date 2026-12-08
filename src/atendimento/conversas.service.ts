@@ -6,6 +6,7 @@ import {
   RegistroCanais,
   ROTULO_DO_TIPO_DE_CANAL,
 } from '../canais/registro-canais';
+import { executarComoSistemaNoBanco } from '../comum/contexto/contexto-requisicao';
 import { calcularAlteracoes } from '../comum/dados/sanitizar';
 import { normalizarEtiquetas } from '../comum/dominio/etiquetas';
 import { rotuloDoPapel, setorDaPessoa } from '../comum/dominio/papeis';
@@ -284,8 +285,12 @@ export class ConversasService {
     usuario: UsuarioAutenticado,
     conversa: ConversaDetalhada,
   ): Promise<boolean> {
-    if (!conversa.negocio) {
+    if (!conversa.negocioId) {
       return true;
+    }
+    // R35.2: o negócio ligado que a pessoa não vê nem vem do banco (a RLS o esconde).
+    if (!conversa.negocio) {
+      return false;
     }
     return (await funisAcessiveis(this.prisma, usuario)).podeVerNegocio({
       funilId: conversa.negocio.funil.id,
@@ -377,14 +382,18 @@ export class ConversasService {
       },
       orderBy: [{ nome: 'asc' }, { id: 'asc' }],
     });
-    const cargas = await this.prisma.conversa.groupBy({
-      by: ['responsavelId'],
-      where: {
-        responsavelId: { in: pessoas.map((pessoa) => pessoa.id) },
-        status: { not: 'RESOLVIDA' },
-      },
-      _count: { _all: true },
-    });
+    // A carga de cada pessoa conta as conversas dela, inclusive as que quem
+    // pergunta não vê (só o número sai; R35.2: contada como sistema).
+    const cargas = await executarComoSistemaNoBanco(() =>
+      this.prisma.conversa.groupBy({
+        by: ['responsavelId'],
+        where: {
+          responsavelId: { in: pessoas.map((pessoa) => pessoa.id) },
+          status: { not: 'RESOLVIDA' },
+        },
+        _count: { _all: true },
+      }),
+    );
     const porPessoa = new Map(
       cargas.map((carga) => [carga.responsavelId, carga._count._all]),
     );
@@ -596,10 +605,13 @@ export class ConversasService {
       if (!pessoa) {
         atualizada = await this.motor.distribuir(tx, atualizada);
       }
-      const destino = await tx.conversa.findUniqueOrThrow({
-        where: { id },
-        include: INCLUIR_CONVERSA,
-      });
+      // R35.2: a conversa pode ter saído do alcance de quem transferiu (a API já autorizou).
+      const destino = await executarComoSistemaNoBanco(() =>
+        tx.conversa.findUniqueOrThrow({
+          where: { id },
+          include: INCLUIR_CONVERSA,
+        }),
+      );
       const descricao = [
         destino.responsavel ? `para ${destino.responsavel.nome}` : null,
         filaDestino ? `na fila ${filaDestino.nome}` : null,
@@ -654,14 +666,17 @@ export class ConversasService {
     // Quem deixou de ver a conversa (inclusive quem transferiu) sai da sala dela.
     await this.podarSala(id);
     if (!continuaVendo) {
-      const conversa = await this.prisma.conversa.findUniqueOrThrow({
-        where: { id },
-        include: INCLUIR_CONVERSA_DETALHE,
-      });
+      // Quem transferiu para fora do próprio alcance recebe a última foto da
+      // conversa (R35.2: lida como sistema, porque a pessoa já não a vê).
+      const conversa = await executarComoSistemaNoBanco(() =>
+        this.prisma.conversa.findUniqueOrThrow({
+          where: { id },
+          include: INCLUIR_CONVERSA_DETALHE,
+        }),
+      );
       const canal = await this.prisma.canal.findUniqueOrThrow({
         where: { id: conversa.canalId },
       });
-      // Quem transferiu para fora do próprio alcance recebe a última foto da conversa.
       return {
         ...this.montarDetalhe(
           conversa,
@@ -763,6 +778,75 @@ export class ConversasService {
       await this.motor.publicarContagens(tx, this.motor.afetadosPor(conversa));
     });
     return this.detalhar(usuario, id);
+  }
+
+  /**
+   * Resolve a conversa sem uma pessoa (R31.26: o follow-up do SDR ficou sem
+   * resposta): **sem** pesquisa de satisfação, com o aviso de sistema, a
+   * auditoria (o ator é o do contexto, por exemplo `IA`) e o mesmo evento
+   * `conversa.resolvida`. Roda na transação de quem chama; devolve `false` se a
+   * conversa não existe ou já estava resolvida.
+   */
+  async resolverPeloSistema(
+    tx: Tx,
+    id: string,
+    opcoes: { aviso: string; resumoDaAuditoria: string },
+  ): Promise<boolean> {
+    await tx.$queryRaw`SELECT id FROM conversas WHERE id = ${id}::uuid FOR UPDATE`;
+    const conversa = await tx.conversa.findUnique({
+      where: { id },
+      include: {
+        contato: { select: { nome: true } },
+        fila: { select: { area: true } },
+      },
+    });
+    if (!conversa || conversa.status === 'RESOLVIDA') {
+      return false;
+    }
+    const agora = new Date();
+    const resolvida = await tx.conversa.update({
+      where: { id },
+      data: {
+        status: 'RESOLVIDA',
+        resolvidaEm: agora,
+        resolvidaPorId: null,
+        aguardandoDesde: null,
+        naoLidas: 0,
+      },
+    });
+    await tx.mensagem.updateMany({
+      where: { conversaId: id, direcao: 'ENTRADA', lidaEm: null },
+      data: { lidaEm: agora },
+    });
+    await this.motor.avisoDeSistema(
+      tx,
+      { ...resolvida, fila: conversa.fila },
+      opcoes.aviso,
+      { evento: 'resolvida' },
+    );
+    await this.auditoria.registrar(tx, {
+      acao: 'conversa.resolvida',
+      entidade: 'conversa',
+      entidadeId: id,
+      resumo: opcoes.resumoDaAuditoria,
+      dados: { pesquisaEnviada: false, peloSistema: true },
+      relacionados: { contato: conversa.contatoId },
+    });
+    await this.eventos.publicar(tx, EVENTOS_DO_ATENDIMENTO.CONVERSA_RESOLVIDA, {
+      conversaId: id,
+      canalId: conversa.canalId,
+      contatoId: conversa.contatoId,
+      filaId: conversa.filaId,
+      responsavelId: conversa.responsavelId,
+      resolvidaPorId: null,
+      duracaoSegundos: Math.round(
+        (agora.getTime() - conversa.criadoEm.getTime()) / 1000,
+      ),
+      pesquisaEnviada: false,
+    });
+    await this.motor.emitirConversa(tx, id);
+    await this.motor.publicarContagens(tx, this.motor.afetadosPor(conversa));
+    return true;
   }
 
   /**
